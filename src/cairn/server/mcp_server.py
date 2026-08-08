@@ -406,10 +406,9 @@ async def _socket_watchdog_once():
                 await w.wait_closed()
             except (OSError, asyncio.TimeoutError):
                 logger.warning("Hook socket unresponsive, re-creating...")
-                try:
-                    sock_path.unlink()
-                except OSError:
-                    pass
+                # start_hook_server owns the stale-socket check and unlink so
+                # sibling watchdogs cannot delete a socket another process
+                # just rebound between this probe and the restart attempt.
                 await hs.start_hook_server()
     except Exception as e:
         logger.warning("Socket watchdog iteration failed: %s", e)
