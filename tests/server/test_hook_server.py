@@ -442,6 +442,61 @@ async def _rebind_body():
         await H.stop_hook_server()
 
 
+def test_start_reuses_live_socket_from_sibling_process(monkeypatch):
+    """A second stdio MCP process must not unlink the live hook socket owned
+    by the first process. It should start without becoming the hook owner."""
+    monkeypatch.setattr(H, "SOCK_PATH", _TEST_SOCK)
+    asyncio.run(_reuse_sibling_socket_body())
+
+
+async def _reuse_sibling_socket_body():
+    H._server = None
+    H._bound_inode = None
+    if _TEST_SOCK.exists():
+        _TEST_SOCK.unlink()
+
+    sibling = await asyncio.start_unix_server(H._handle, path=str(_TEST_SOCK))
+    sibling_inode = _TEST_SOCK.stat().st_ino
+    try:
+        owned = await H.start_hook_server()
+        assert owned is None, "a live sibling socket must remain the shared hook owner"
+        assert _TEST_SOCK.stat().st_ino == sibling_inode
+
+        await H.stop_hook_server()
+        assert _TEST_SOCK.exists(), "a non-owner must not unlink the sibling's socket"
+    finally:
+        if H._server is not None:
+            await H.stop_hook_server()
+        sibling.close()
+        await sibling.wait_closed()
+        if _TEST_SOCK.exists():
+            _TEST_SOCK.unlink()
+
+
+def test_start_bind_race_fails_open(monkeypatch):
+    """If another process wins between the existence check and bind, the
+    optional hook server must not take down the MCP initialization."""
+    monkeypatch.setattr(H, "SOCK_PATH", _TEST_SOCK)
+
+    async def race_winner_is_responsive():
+        return True
+
+    async def lose_bind_race(*args, **kwargs):
+        raise FileExistsError(17, "File exists", str(_TEST_SOCK))
+
+    monkeypatch.setattr(H, "_socket_is_responsive", race_winner_is_responsive, raising=False)
+    monkeypatch.setattr(H.asyncio, "start_unix_server", lose_bind_race)
+
+    async def body():
+        H._server = None
+        H._bound_inode = None
+        if _TEST_SOCK.exists():
+            _TEST_SOCK.unlink()
+        assert await H.start_hook_server() is None
+
+    asyncio.run(body())
+
+
 def test_watchdog_iteration_restores_socket(monkeypatch):
     """The extracted watchdog iteration must restore a working socket."""
     monkeypatch.setattr(H, "SOCK_PATH", _TEST_SOCK)

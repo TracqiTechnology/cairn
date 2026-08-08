@@ -452,30 +452,75 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
             pass
 
 
+async def _socket_is_responsive() -> bool:
+    """Return whether the shared hook socket currently has a live listener."""
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_unix_connection(path=str(SOCK_PATH)), timeout=0.5
+        )
+        writer.close()
+        await writer.wait_closed()
+        return True
+    except (OSError, asyncio.TimeoutError):
+        return False
+
+
+def _owns_socket_path() -> bool:
+    """Return whether ``SOCK_PATH`` still names the socket this process bound."""
+    if _bound_inode is None:
+        return False
+    try:
+        st = SOCK_PATH.stat()
+        return (st.st_dev, st.st_ino) == _bound_inode
+    except OSError:
+        return False
+
+
 async def start_hook_server() -> "asyncio.AbstractServer | None":
     """Create (or return the existing, healthy) Unix-socket hook server.
 
-    Self-healing: if the socket path was unlinked externally (a sibling
-    session's shutdown), the cached server is listening on an orphaned
-    inode that no client can reach — close it and bind a fresh socket.
+    Only one of the independent stdio MCP processes owns the shared socket.
+    Siblings reuse a responsive listener, and a process that loses the bind
+    race fails open because hook dispatch is optional to the MCP transport.
+
+    Self-healing: if the socket path is stale or was unlinked externally, the
+    cached server is closed and this process attempts to bind a fresh socket.
     """
     global _server, _bound_inode
     if _server is not None:
-        if SOCK_PATH.exists():
+        if _owns_socket_path() and await _socket_is_responsive():
             return _server  # healthy — idempotent no-op
         old, _server = _server, None
+        _bound_inode = None
         old.close()
         try:
             await old.wait_closed()
         except Exception:
             pass
-    try:
-        if SOCK_PATH.exists():
-            SOCK_PATH.unlink()
-    except OSError:
-        pass
+
     SOCK_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _server = await asyncio.start_unix_server(_handle, path=str(SOCK_PATH))
+    if SOCK_PATH.exists():
+        if await _socket_is_responsive():
+            logger.debug("Using hook socket owned by a sibling process at %s", SOCK_PATH)
+            return None
+        try:
+            SOCK_PATH.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning("Cannot remove stale hook socket at %s: %s", SOCK_PATH, exc)
+            return None
+
+    try:
+        _server = await asyncio.start_unix_server(_handle, path=str(SOCK_PATH))
+    except OSError as exc:
+        if await _socket_is_responsive():
+            logger.debug("Lost hook socket bind race to a sibling process at %s", SOCK_PATH)
+        else:
+            logger.warning("Cannot start optional hook server at %s: %s", SOCK_PATH, exc)
+        _server = None
+        return None
+
     try:
         SOCK_PATH.chmod(0o600)
     except OSError:
@@ -504,9 +549,9 @@ async def stop_hook_server(_legacy_server: object = None) -> None:
             pass
         _server = None
     try:
-        if SOCK_PATH.exists():
+        if _bound_inode is not None and SOCK_PATH.exists():
             st = SOCK_PATH.stat()
-            if _bound_inode is None or (st.st_dev, st.st_ino) == _bound_inode:
+            if (st.st_dev, st.st_ino) == _bound_inode:
                 SOCK_PATH.unlink()
     except OSError:
         pass
