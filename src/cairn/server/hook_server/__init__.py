@@ -57,7 +57,21 @@ _DEFAULTS: Dict[str, Any] = {
     "debounce_s": 20.0,      # same file surfaced at most once per window
     "max_block_chars": 600,  # hard cap on the whole injected block
     "project_debounce_s": 600.0,  # project-knowledge briefing at most every 10 min
+    "budget_ms": 800,        # max time an edit waits for surfacing (0 = no limit)
 }
+
+# Surfacing that outlived its budget, keyed by session: the block is handed to
+# that session's next surfacing call instead of being thrown away.
+_late_surfacing: Dict[str, "asyncio.Future"] = {}
+_MAX_LATE_SURFACING = 64
+
+# transcript_path -> (size_bytes, monotonic_time) of the last stored digest.
+# A host that ends and restarts its client process constantly fires
+# SessionEnd on every cycle; without this each one costs an LLM call and
+# stores a near-duplicate summary of the same conversation.
+_digested_transcripts: Dict[str, "tuple[int, float]"] = {}
+_MAX_DIGESTED_TRANSCRIPTS = 512
+_DIGEST_MIN_NEW_BYTES = 4000
 
 # Per-project debounce for the knowledge-briefing pass (pass 2).
 _last_project_surfaced: Dict[str, float] = {}
@@ -180,11 +194,27 @@ def _do_surface(payload: Dict[str, Any]) -> str:
     # ~4 chars/token: the packet's own token budget is the primary bound,
     # the char budget below is the backstop.
     packet_budget = max(120, budget // 4)
-    project = payload.get("project") or ""
     session_id = payload.get("session_id") or None
 
     import cairn.bridge as _bridge
+    from cairn.project_scope import find_repo_root, is_within, resolve_project
     from cairn.server import context_handlers as _ctx
+
+    # The client only knows a directory. Memories are scoped by project slug,
+    # and a worktree directory ("feature-x") names nothing — resolve both the
+    # session and the edited file to the repository they belong to.
+    session_dir = payload.get("project") or payload.get("cwd") or ""
+    project = resolve_project(session_dir)
+    file_root = find_repo_root(file_path)
+    if file_root:
+        file_project = resolve_project(file_root)
+    elif is_within(file_path, session_dir):
+        file_project = project
+    else:
+        # A plan file, a scratchpad, a file under $HOME: its name says nothing
+        # about any project ("quiet harbor plans"), so there is no file
+        # context to recall.
+        file_project = ""
 
     lines: list = []
     pass1_used: set = set()
@@ -203,7 +233,7 @@ def _do_surface(payload: Dict[str, Any]) -> str:
     # None = never surfaced: always eligible. (A 0.0 default broke on freshly
     # booted CI runners — time.monotonic() is boot-relative, so uptime <
     # debounce_s made the FIRST surface of every file look debounced.)
-    if _prev is None or now - _prev >= float(cfg["debounce_s"]):
+    if file_project and (_prev is None or now - _prev >= float(cfg["debounce_s"])):
         # Record the attempt even when empty so we don't re-query the same
         # file for every keystroke-triggered edit within the window.
         _prune_debounce(now, float(cfg["debounce_s"]))
@@ -216,7 +246,7 @@ def _do_surface(payload: Dict[str, Any]) -> str:
                 _bridge._get_store(),
                 task=f"{_natural_tokens(filename)} {_natural_tokens(dirname)}".strip(),
                 files=[file_path],
-                scope={"project": project or None, "session_id": session_id},
+                scope={"project": file_project, "session_id": session_id},
                 mode="before_edit",
                 budget_tokens=packet_budget,
                 include_receipt=False,
@@ -231,11 +261,10 @@ def _do_surface(payload: Dict[str, Any]) -> str:
     _pprev = _last_project_surfaced.get(project) if project else None
     if project and (_pprev is None or now - _pprev >= float(cfg["project_debounce_s"])):
         _last_project_surfaced[project] = now
-        pname = os.path.basename(project.rstrip("/")) or project
         try:
             pkt = _ctx.build_context_packet(
                 _bridge._get_store(),
-                task=f"{_natural_tokens(pname)} architecture decisions constraints lessons plans",
+                task=f"{_natural_tokens(project)} architecture decisions constraints lessons plans",
                 scope={"project": project, "session_id": session_id},
                 mode="planning",
                 budget_tokens=packet_budget,
@@ -332,7 +361,16 @@ def _do_compact_capture(payload: Dict[str, Any], source: str = "pre-compact") ->
     residual duplicates between the two capture points stay diagnosable.
     """
     try:
-        tail = _transcript_tail(payload.get("transcript_path") or "")
+        transcript_path = payload.get("transcript_path") or ""
+        try:
+            size = os.path.getsize(transcript_path)
+        except OSError:
+            size = 0
+        seen = _digested_transcripts.get(transcript_path)
+        if seen is not None and size - seen[0] < _DIGEST_MIN_NEW_BYTES:
+            logger.debug("%s: transcript unchanged since its last digest, skipping", source)
+            return
+        tail = _transcript_tail(transcript_path)
         if len(tail) < 500:
             logger.debug("pre_compact: transcript tail too small, skipping")
             return
@@ -344,6 +382,10 @@ def _do_compact_capture(payload: Dict[str, Any], source: str = "pre-compact") ->
         if not (digest or "").strip():
             logger.debug("pre_compact: empty digest, skipping store")
             return
+        if len(_digested_transcripts) >= _MAX_DIGESTED_TRANSCRIPTS:
+            oldest = min(_digested_transcripts, key=lambda k: _digested_transcripts[k][1])
+            del _digested_transcripts[oldest]
+        _digested_transcripts[transcript_path] = (size, time.monotonic())
         import cairn.bridge as _bridge
         store = _bridge._get_store()
         store.store(
@@ -406,13 +448,54 @@ async def _dispatch(hook: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     if hook != "surface_memories":
         return {"output": "", "exit_code": 0}
     try:
-        loop = asyncio.get_running_loop()
-        from cairn.server.mcp_server import _SQLITE_EXECUTOR
-        block = await loop.run_in_executor(_SQLITE_EXECUTOR, _do_surface, payload)
+        block = await _surface_within_budget(payload)
     except Exception as e:  # never propagate to the session
         logger.debug("surface_memories failed: %s", e)
         block = ""
     return {"output": block or "", "exit_code": 0}
+
+
+def _collect_late_block(key: str) -> str:
+    """Take the block of an earlier call for this session that overran its budget."""
+    pending = _late_surfacing.get(key)
+    if pending is None or not pending.done():
+        return ""
+    del _late_surfacing[key]
+    try:
+        return pending.result() or ""
+    except Exception:
+        return ""
+
+
+async def _surface_within_budget(payload: Dict[str, Any]) -> str:
+    """Run surfacing in the DB executor, but never keep the edit waiting past
+    ``surface.budget_ms``. The executor is shared with stores, maintenance and
+    LLM-backed jobs, and the embedder reloads after idling, so a call can take
+    seconds through no fault of its own. An overrun answers empty now and its
+    block is delivered with the same session's next call."""
+    loop = asyncio.get_running_loop()
+    from cairn.server.mcp_server import _SQLITE_EXECUTOR
+
+    key = str(payload.get("session_id") or payload.get("project") or "")
+    late = _collect_late_block(key)
+    future = loop.run_in_executor(_SQLITE_EXECUTOR, _do_surface, payload)
+    budget_s = float(_cfg().get("budget_ms", 0) or 0) / 1000.0
+    if budget_s <= 0:
+        block = await future
+    else:
+        try:
+            block = await asyncio.wait_for(asyncio.shield(future), timeout=budget_s)
+        except asyncio.TimeoutError:
+            block = ""
+            future.add_done_callback(lambda f: f.exception())  # never "exception was never retrieved"
+            if key and key not in _late_surfacing:
+                for stale in [k for k, f in _late_surfacing.items() if f.done()][: max(
+                        0, len(_late_surfacing) - _MAX_LATE_SURFACING + 1)]:
+                    del _late_surfacing[stale]
+                if len(_late_surfacing) < _MAX_LATE_SURFACING:
+                    _late_surfacing[key] = future
+            logger.info("surface_memories exceeded its %.0f ms budget; block deferred", budget_s * 1000)
+    return "\n".join(part for part in (late, block) if part)
 
 
 async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

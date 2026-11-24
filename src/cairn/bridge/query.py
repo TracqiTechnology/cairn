@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 import cairn.bridge as _bridge
 from cairn.sqlite_store._types import SurfacingContext  # noqa: F401 (annotation)
+from cairn.types import all_tags
 
 logger = logging.getLogger("cairn.bridge.query")
 
@@ -144,7 +145,7 @@ def query(
         if filter_tags and results:
             filter_set = {t.lower() for t in filter_tags}
             results = [
-                r for r in results if filter_set.issubset({str(t).lower() for t in (r.metadata or {}).get("tags", [])})
+                r for r in results if filter_set.issubset({str(t).lower() for t in all_tags(r.metadata)})
             ]
 
         # Filter by memory_type
@@ -324,7 +325,7 @@ def query_structured(
         if filter_tags and results:
             filter_set = {t.lower() for t in filter_tags}
             results = [
-                r for r in results if filter_set.issubset({str(t).lower() for t in (r.metadata or {}).get("tags", [])})
+                r for r in results if filter_set.issubset({str(t).lower() for t in all_tags(r.metadata)})
             ]
 
         # Filter by memory_type

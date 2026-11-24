@@ -71,7 +71,19 @@ _LAST_UNLOAD_CHECK: float = 0.0  # monotonic timestamp of last idle check
 # Env-overridable: CI test suites pin this high so a slow runner can't
 # idle-unload the model mid-suite (a failed reload under memory pressure
 # degrades to hash embeddings and fails retrieval tests confusingly).
-_IDLE_TIMEOUT_S = int(os.environ.get("CAIRN_EMBED_IDLE_TIMEOUT_S", "600"))  # 10 minutes
+_IDLE_TIMEOUT_DEFAULT_S = 600  # 10 minutes
+
+
+def _idle_timeout_s() -> int:
+    """Read at use, not at import: the HTTP daemon raises it at startup (one
+    shared process should keep its model warm), after this module may already
+    have been imported."""
+    try:
+        return int(os.environ.get("CAIRN_EMBED_IDLE_TIMEOUT_S", str(_IDLE_TIMEOUT_DEFAULT_S)))
+    except ValueError:
+        return _IDLE_TIMEOUT_DEFAULT_S
+
+
 _UNLOAD_CHECK_INTERVAL_S = 60  # check at most once per 60s
 
 # Circuit breaker cooldown — allow retry after transient failures
@@ -204,10 +216,11 @@ def _maybe_unload_model():
         return
     if _LAST_EMBED_TIME == 0.0:
         return
-    if now - _LAST_EMBED_TIME < _IDLE_TIMEOUT_S:
+    idle_timeout = _idle_timeout_s()
+    if now - _LAST_EMBED_TIME < idle_timeout:
         return
 
-    logger.info("Idle-unloading embedding model (idle > %ds)", _IDLE_TIMEOUT_S)
+    logger.info("Idle-unloading embedding model (idle > %ds)", idle_timeout)
     _EMBEDDING_MODEL = None
     _EMBEDDING_BACKEND = None
     _LAST_EMBED_TIME = 0.0  # Reset so idle detection works correctly on reload

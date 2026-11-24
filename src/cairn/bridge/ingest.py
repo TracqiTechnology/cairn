@@ -248,9 +248,9 @@ def _extract_tags(content: str, project: Optional[str] = None) -> List[str]:
     for w in words:
         if w in _TAG_CONCEPTS:
             tags.add(_CONCEPT_CANONICAL.get(w, w))
-    # File paths
-    for match in re.findall(r"(?:/[\w.\-]+){2,}", content):
-        tags.add(match)
+    # File paths — collected separately: they are the least reusable terms,
+    # and an alphabetical cut used to keep "/a/b.py" ahead of "python".
+    paths = list(dict.fromkeys(re.findall(r"(?:/[\w.\-]+){2,}", content)))
     # File extensions mentioned inline (e.g. ".py", ".ts")
     for ext in re.findall(r"\b\w+\.(py|js|ts|tsx|rs|go|rb|java|swift|sql|sh|yaml|json|toml)\b", content.lower()):
         ext_map = {
@@ -267,7 +267,9 @@ def _extract_tags(content: str, project: Optional[str] = None) -> List[str]:
     # Project name
     if project:
         tags.add(Path(project).name.lower())
-    return sorted(tags)[:10]
+    # Vocabulary terms first, then paths with whatever room is left.
+    ordered = sorted(tags)
+    return (ordered + [p for p in paths if p not in tags])[:10]
 
 
 def _infer_temporal_range(query_text: str) -> Optional[tuple]:
@@ -539,7 +541,7 @@ def _auto_relate(store, node_id: str, max_related: int = 3, min_similarity: floa
     """Create typed edges from node_id to its most similar existing memories.
 
     Edge types are inferred from metadata signals:
-      - same_entity: both memories share the same entity_id
+      - same_entity: both memories share the same entity_id AND are highly similar (>= 0.80)
       - evolution: same event_type with high similarity (concept update)
       - temporal_cluster: created within 1 hour of each other
       - related: fallback for very high similarity (>= 0.80) with no stronger type
@@ -569,8 +571,12 @@ def _auto_relate(store, node_id: str, max_related: int = 3, min_similarity: floa
             r_entity = r_meta.get("entity_id", "")
             r_event = r_meta.get("event_type", "")
 
-            # Classify edge type from strongest to weakest signal
-            if src_entity and r_entity and src_entity == r_entity:
+            # Classify edge type from strongest to weakest signal. Sharing an
+            # entity labels a strong pair; it does not make a weak one related.
+            # With one umbrella entity for a whole company, "same entity" alone
+            # linked every memory to its three nearest neighbours at >= 0.65 —
+            # below the similarity of two random memories from one repository.
+            if src_entity and r_entity and src_entity == r_entity and r.relevance >= 0.80:
                 edge_type = "same_entity"
             elif src_event and r_event and src_event == r_event and r.relevance >= 0.75:
                 edge_type = "evolution"
@@ -631,69 +637,19 @@ def _schedule_auto_relate(store, node_id: str) -> None:
     if hasattr(store, "register_background_thread"):
         store.register_background_thread(t)
     t.start()
-_CROSS_TYPE_SUPERSEDE = {
-    "user_preference": {"decision"},
-}
-
-
 def _detect_and_supersede(
     store, node_id: str, content: str, event_type: str,
     entity_id: Optional[str] = None,
 ) -> int:
-    """Detect contradicting memories and mark old ones as superseded.
+    """Deprecated no-op, kept so external callers keep importing.
 
-    Only runs for decision, user_preference, user_fact types.
-    Uses embedding similarity to find candidates, then checks for topic
-    overlap with different content — indicating a contradiction/update.
-
-    Cross-type supersession: user_preference can supersede decision memories
-    (e.g. "stop suggesting HN" supersedes "post Show HN on Tuesday").
-
-    Returns count of superseded memories.
+    This was a third, independent supersession pass (any same-type neighbour
+    at cosine >= 0.80, no project check) layered on top of the store's own.
+    Supersession is now decided in exactly one place —
+    ``sqlite_store._store.may_supersede``, applied by ``SQLiteStore.store()`` —
+    so a memory is never hidden by a rule that policy does not contain.
     """
-    _SUPERSEDE_TYPES = {"decision", "user_preference", "user_fact"}
-    if event_type not in _SUPERSEDE_TYPES:
-        return 0
-    try:
-        embedding = store.get_embedding(node_id)
-        if not embedding:
-            return 0
-        similar = store.find_similar(embedding, limit=5)
-        superseded = 0
-        content_norm = content[:100].strip().lower()
-        cross_targets = _CROSS_TYPE_SUPERSEDE.get(event_type)
-        for r in similar:
-            if r.id == node_id:
-                continue
-            if (r.metadata or {}).get("superseded"):
-                continue
-            r_type = (r.metadata or {}).get("event_type", "")
-            if r_type != event_type:
-                if not cross_targets or r_type not in cross_targets:
-                    continue
-            if r.relevance < 0.80:
-                continue
-            if entity_id:
-                r_entity = (r.metadata or {}).get("entity_id", "")
-                if r_entity and r_entity != entity_id:
-                    continue
-            existing_norm = r.content[:100].strip().lower()
-            if content_norm == existing_norm:
-                continue
-            store.mark_superseded(r.id, superseded_by=node_id)
-            store.add_edge(node_id, r.id, "supersedes", r.relevance)
-            superseded += 1
-            logger.info(
-                "Ingest superseded %s (sim=%.2f) by %s",
-                r.id[:12], r.relevance, node_id[:12],
-            )
-        if superseded:
-            store.stats.setdefault("ingest_superseded", 0)
-            store.stats["ingest_superseded"] += superseded
-        return superseded
-    except Exception as e:
-        logger.debug("_detect_and_supersede failed for %s: %s", node_id[:12], e)
-        return 0
+    return 0
 
 
 def _split_atomic_facts(content: str, event_type: str) -> List[str]:

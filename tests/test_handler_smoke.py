@@ -87,11 +87,12 @@ class TestCairnStore:
         assert not _is_error(result)
         node_id = _extract_node_id(_text(result))
 
-        # Verify the memory was stored with the CWD as project
+        # The CWD's repository is the project, stored as a slug (never the raw
+        # path: a path cannot match slug-scoped retrieval).
         from cairn.bridge import _get_store
         stored = _get_store().get_node(node_id)
         assert stored is not None
-        assert stored.metadata.get("project") == fake_cwd
+        assert stored.metadata.get("project") == "cairn"
 
     @pytest.mark.asyncio
     async def test_store_explicit_project_overrides_cwd(self):
@@ -108,7 +109,7 @@ class TestCairnStore:
         from cairn.bridge import _get_store
         stored = _get_store().get_node(node_id)
         assert stored is not None
-        assert stored.metadata.get("project") == explicit
+        assert stored.metadata.get("project") == "acme-app"
 
 
 # ============================================================================

@@ -110,7 +110,8 @@ class TestFactExtraction:
     def test_facts_stored_in_metadata(self, tmp_path):
         """Fact extraction runs at store-time for high-value event types.
 
-        Facts are merged into the 'tags' metadata field (not a separate 'facts' key).
+        Fact terms are stored with the other machine-extracted terms in
+        'auto_tags' — never mixed into the caller's own 'tags'.
         """
         from cairn.bridge import auto_capture, _get_store
         import cairn.bridge as bridge
@@ -134,8 +135,8 @@ class TestFactExtraction:
         for r in results:
             if "JWT" in r.content:
                 found = True
-                # Facts are merged into tags, not stored as metadata["facts"]
-                tags = r.metadata.get("tags", [])
+                # Extracted terms live in auto_tags, apart from the caller's tags
+                tags = r.metadata.get("auto_tags", [])
                 assert isinstance(tags, list)
                 assert len(tags) > 0
                 # Should have extracted jwt-related terms as tags

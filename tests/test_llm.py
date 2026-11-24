@@ -216,7 +216,7 @@ class TestRegistryProviders:
         assert kw["base_url"] == "https://generativelanguage.googleapis.com/v1beta/openai/"
         assert kw["api_key"] == "gk-1"
         model = mock_openai.OpenAI.return_value.chat.completions.create.call_args.kwargs["model"]
-        assert model == "gemini-2.5-flash-lite"
+        assert model == "gemini-3.5-flash-lite"
 
     def test_generic_key_fallback_for_named_provider(self, monkeypatch):
         """A named provider works with only the generic CAIRN_LLM_API_KEY set."""

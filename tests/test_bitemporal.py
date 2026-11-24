@@ -11,9 +11,9 @@ class TestBitemporalSchema:
     """Test schema migration adds bi-temporal columns."""
 
     def test_schema_version_is_12(self, store):
-        assert SCHEMA_VERSION == 16
+        assert SCHEMA_VERSION == 18
         row = store._conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-        assert row[0] == 16
+        assert row[0] == 18
 
     def test_valid_from_column_exists(self, store):
         info = store._conn.execute("PRAGMA table_info(memories)").fetchall()

@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Fixes from an audit of a store that had run for four months (3,500 memories,
+13,400 logged queries).
+
+### Fixed
+- **Automatic supersession hid valid memories.** Three separate paths
+  superseded any same-type neighbour at cosine 0.75-0.88 with no project
+  check — bars that predate gte-modernbert, on which the median decision
+  already sits at 0.80 to its nearest neighbour. 557 valid memories were
+  hidden; 18 of 20 hand-judged pairs were not contradictions. There is now one
+  rule (`may_supersede`): same kind, entity and project, still active, cosine
+  >= 0.90 (`CAIRN_SUPERSEDE_MIN_SIMILARITY`), or an explicit "CORRECTION to
+  mem-…". `scripts/repair_supersessions.py` re-judges existing supersessions
+  and restores the rest.
+- **Ambient surfacing never showed a session its own project's memories.** The
+  hook sent the working directory as the project and exact-matched it against
+  the slug memories are tagged with. Projects are now one slug per repository
+  everywhere (`cairn.project_scope`; worktrees roll up to their main checkout;
+  schema v17 rewrites path-valued rows).
+- Surfacing counts a memory as accessed only when it is rendered, and logs
+  project, session and rendered ids (`query_log`, schema v18). The fast-path
+  and hot-tier query shortcuts — which bypassed the status and project filters
+  and fed a popularity loop — are removed.
+- **A failing LLM provider was silent.** Failures are logged at WARNING and
+  mirrored to `llm-health.json`; enrichment and rollup no longer advance their
+  marker when a configured provider returns nothing.
+- stdio servers exceeded their own 1 GB memory limit while loading the default
+  embedder and exited ~15 s after start. The limit is 3 GB.
+- The test suite could write to the real `~/.cairn` after any fixture popped
+  `CAIRN_HOME`.
+- Batch `cairn_store` wrote untyped rows scoped to the server's cwd.
+- Caller tags could be truncated out of `metadata.tags` by auto-tagging;
+  extracted terms now live in `metadata.auto_tags`.
+- Sharing an `entity_id` no longer links weakly similar memories in the graph.
+- Contradiction heuristics only judge short statements (<= 400 chars). On
+  paragraph-length notes they fired on ordinary words ("not", "now",
+  "before"/"after"): 675 of 679 recorded contradictions involved a long memory,
+  none of 8 sampled were real, and each dropped a memory from surfaced packets.
+
+### Added
+- Weekly `eval` and `doctor` maintenance jobs, and store-health checks
+  (provider health, enrichment backlog, surfacing scope, supersession rate)
+  shared with `cairn doctor`.
+- `surface.budget_ms` (800): an edit never waits longer for surfacing; an
+  overrun's block is delivered with the session's next call.
+- `CAIRN_LLM_MAX_RPM`: client-side pacing for rate-limited (free-tier) keys.
+- `config.json`: `projects.paths` / `projects.aliases` map checkouts and legacy
+  names to slugs; `store.require` lists fields every `cairn_store` must carry.
+
+### Changed
+- Gemini defaults are `gemini-3.5-flash-lite` / `gemini-3.8-flash` (the 2.5
+  models are retired for new keys).
+- The HTTP daemon keeps its embedder loaded for 12 h instead of 10 min.
+
 ## [2.2.1] - 2026-07-31
 
 ### Fixed

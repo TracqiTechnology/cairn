@@ -32,12 +32,9 @@ _CLEANUP_INTERVAL = 3600  # seconds
 _QUERY_CACHE_MAX = 128
 _QUERY_CACHE_TTL_S = 60  # seconds
 _QUERY_CACHE_WARM_TTL_S = 300  # seconds — extended TTL for high-confidence results (#2)
-_HOT_CACHE_SIZE = 50  # Top N memories by access_count to keep in-memory (#2)
-_HOT_CACHE_REFRESH_S = 300  # Refresh hot cache every 5 minutes (#2)
 _SESSION_CACHE_MAX = 32  # Max session_id entries in session affinity cache
 _PREFETCH_CACHE_MAX = 32  # Max stem entries in prefetch cache
 _TRIGRAM_FINGERPRINT_CHARS = 200  # Max chars for trigram fingerprint (#1)
-_FAST_PATH_MIN_OVERLAP = 0.60  # Minimum trigram Jaccard for fast-path match (#1)
 _RRF_K = 60  # Reciprocal Rank Fusion constant (Cormack et al., 2009)
 
 # Regex for content canonicalization (#6)
@@ -113,23 +110,6 @@ def _canonicalize(text: str) -> str:
     text = _MARKDOWN_STRIP_RE.sub(" ", text)
     text = _WHITESPACE_COLLAPSE_RE.sub(" ", text).strip()
     return text.lower()
-
-
-def _trigram_fingerprint(text: str) -> frozenset:
-    """Compute character-level trigram fingerprint for fast-path lookup (#1)."""
-    canonical = _canonicalize(text[:_TRIGRAM_FINGERPRINT_CHARS])
-    if len(canonical) < 3:
-        return frozenset()
-    return frozenset(canonical[i:i+3] for i in range(len(canonical) - 2))
-
-
-def _trigram_jaccard(fp_a: frozenset, fp_b: frozenset) -> float:
-    """Jaccard similarity between two trigram fingerprints."""
-    if not fp_a or not fp_b:
-        return 0.0
-    intersection = len(fp_a & fp_b)
-    union = len(fp_a | fp_b)
-    return intersection / union if union > 0 else 0.0
 
 
 

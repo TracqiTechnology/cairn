@@ -23,13 +23,8 @@ from ._types import (
     _serialize_f32,
     _deserialize_f32,
     _canonicalize,
-    _trigram_fingerprint,
-    _trigram_jaccard,
     _SURFACING_THRESHOLDS,
     _INTENT_WEIGHTS,
-    _HOT_CACHE_SIZE,
-    _HOT_CACHE_REFRESH_S,
-    _FAST_PATH_MIN_OVERLAP,
 )
 
 __all__ = [
@@ -43,11 +38,6 @@ __all__ = [
     "_serialize_f32",
     "_deserialize_f32",
     "_canonicalize",
-    "_trigram_fingerprint",
-    "_trigram_jaccard",
     "_SURFACING_THRESHOLDS",
     "_INTENT_WEIGHTS",
-    "_HOT_CACHE_SIZE",
-    "_HOT_CACHE_REFRESH_S",
-    "_FAST_PATH_MIN_OVERLAP",
 ]

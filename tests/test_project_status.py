@@ -91,7 +91,7 @@ class TestProjectStatusGeneration:
         nodes = store.get_by_type("project_status", limit=10)
         project_nodes = [
             n for n in nodes
-            if (n.metadata or {}).get("project") == "/proj/myapp"
+            if (n.metadata or {}).get("project") == "myapp"  # stored as the slug
         ]
         assert len(project_nodes) >= 1
         assert "myapp" in project_nodes[0].content

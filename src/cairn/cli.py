@@ -2668,6 +2668,11 @@ def _doctor_check_retrieval_trend(report) -> None:
         _hist = CAIRN_DIR / "logs" / "eval-history.csv"
         if _hist.exists():
             _rows = [ln.split(",") for ln in _hist.read_text().strip().splitlines()[1:] if ln]
+            # Compare like with like: a new probe set has its own difficulty, so
+            # the trend only spans runs of the probe set used most recently.
+            _latest_probes = _rows[-1][4] if _rows and len(_rows[-1]) >= 5 else None
+            if _latest_probes:
+                _rows = [r for r in _rows if len(r) >= 5 and r[4] == _latest_probes]
             _mrrs = [float(r[1]) for r in _rows if len(r) >= 2]
             if len(_mrrs) >= 5:
                 _prev = sorted(_mrrs[:-1])
@@ -2681,7 +2686,8 @@ def _doctor_check_retrieval_trend(report) -> None:
             else:
                 report.ok(f"Retrieval eval history: {len(_mrrs)} run(s) (trend needs 5)")
         else:
-            report.ok("Retrieval eval history: none yet (nightly job will create it)")
+            report.ok("Retrieval eval history: none yet (the weekly eval job needs a frozen "
+                      "probe set: cairn eval-retrieval --build-probes)")
     except Exception as e:
         report.warn(f"Eval trend check failed: {e}")
 
@@ -2689,7 +2695,8 @@ def _doctor_check_retrieval_trend(report) -> None:
 def _doctor_check_maintenance(report) -> None:
     """Maintenance freshness — stale markers mean the nightly jobs stopped running."""
     _maint_intervals = {"last-consolidate": 3, "last-compact": 3,
-                        "last-backup": 7, "last-doctor": 7}
+                        "last-backup": 7, "last-doctor": 7, "last-eval": 7,
+                        "last-enrich": 1, "last-rollup": 1}
     _stale_maint = []
     for _marker, _days in _maint_intervals.items():
         _mp = CAIRN_DIR / _marker
@@ -2769,6 +2776,8 @@ def cmd_doctor(args):
     _doctor_check_hooks_config(report, client)
     _doctor_check_surfacing(report)
     _doctor_check_query_expansion(report)
+    from cairn.health_checks import run_store_health
+    run_store_health(_doctor_conn, report)
     _doctor_check_retrieval_trend(report)
     _doctor_check_maintenance(report)
     _doctor_check_environment(report)

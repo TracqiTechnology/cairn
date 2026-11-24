@@ -27,9 +27,9 @@ class TestMemoryTypeSchema:
 
     def test_schema_version_is_12(self, store):
         from cairn.schema import SCHEMA_VERSION
-        assert SCHEMA_VERSION == 16
+        assert SCHEMA_VERSION == 18
         row = store._conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-        assert row[0] == 16
+        assert row[0] == 18
 
 
 class TestMemoryTypeAutoClassify:

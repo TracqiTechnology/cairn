@@ -23,78 +23,9 @@ from cairn.sqlite_store import (
     QueryIntent,
     MemoryResult,
     _canonicalize,
-    _trigram_fingerprint,
-    _trigram_jaccard,
     _SURFACING_THRESHOLDS,
     _INTENT_WEIGHTS,
-    _HOT_CACHE_SIZE,
-    _HOT_CACHE_REFRESH_S,
-    _FAST_PATH_MIN_OVERLAP,
 )
-
-
-# ============================================================================
-# 1. Hash-Based Fast-Path Lookup
-# ============================================================================
-
-
-class TestFastPathLookup:
-    """Tests for trigram fingerprint fast-path (#1)."""
-
-    def test_trigram_fingerprint_basic(self):
-        """Trigram fingerprint produces non-empty frozenset for normal text."""
-        fp = _trigram_fingerprint("hello world")
-        assert isinstance(fp, frozenset)
-        assert len(fp) > 0
-
-    def test_trigram_fingerprint_short_text(self):
-        """Text shorter than 3 chars produces empty fingerprint."""
-        assert _trigram_fingerprint("ab") == frozenset()
-        assert _trigram_fingerprint("") == frozenset()
-
-    def test_trigram_fingerprint_case_insensitive(self):
-        """Fingerprints are case-insensitive (via canonicalization)."""
-        fp1 = _trigram_fingerprint("Hello World")
-        fp2 = _trigram_fingerprint("hello world")
-        assert fp1 == fp2
-
-    def test_trigram_jaccard_identical(self):
-        """Identical fingerprints have Jaccard similarity of 1.0."""
-        fp = _trigram_fingerprint("exact match text")
-        assert _trigram_jaccard(fp, fp) == 1.0
-
-    def test_trigram_jaccard_disjoint(self):
-        """Completely different texts have low Jaccard similarity."""
-        fp1 = _trigram_fingerprint("python programming language")
-        fp2 = _trigram_fingerprint("xyz abc qrs tuv")
-        sim = _trigram_jaccard(fp1, fp2)
-        assert sim < 0.3
-
-    def test_trigram_jaccard_empty(self):
-        """Empty fingerprints return 0.0."""
-        assert _trigram_jaccard(frozenset(), frozenset()) == 0.0
-        fp = _trigram_fingerprint("hello")
-        assert _trigram_jaccard(fp, frozenset()) == 0.0
-
-    def test_fast_path_returns_results(self, store):
-        """Fast-path should return results for keyword-heavy queries."""
-        store.store(
-            content="Error: sqlite3.OperationalError: database is locked",
-            session_id="s1",
-            metadata={"event_type": "error_pattern"},
-        )
-        # Touch to populate hot cache
-        store._refresh_hot_cache()
-        results = store._fast_path_lookup("sqlite3.OperationalError database locked")
-        # May or may not match depending on keyword detection — just verify no crash
-        assert isinstance(results, list)
-
-    def test_fast_path_empty_for_conceptual(self, store):
-        """Fast-path should return empty for non-keyword queries."""
-        store.store(content="How authentication works in the system", session_id="s1")
-        store._refresh_hot_cache()
-        results = store._fast_path_lookup("how does authentication work")
-        assert results == []
 
 
 # ============================================================================
@@ -104,28 +35,6 @@ class TestFastPathLookup:
 
 class TestTieredCache:
     """Tests for tiered cache with hot set (#2)."""
-
-    def test_hot_cache_populated_on_init(self, store):
-        """Hot cache should be initialized (possibly empty in fresh store)."""
-        assert hasattr(store, "_hot_memories")
-        assert isinstance(store._hot_memories, dict)
-
-    def test_hot_cache_refresh(self, store):
-        """_refresh_hot_cache populates from high-access memories."""
-        nid = store.store(content="Frequently accessed memory about testing patterns")
-        # Bump access_count directly
-        store._conn.execute(
-            "UPDATE memories SET access_count = 50 WHERE node_id = ?", (nid,)
-        )
-        store._conn.commit()
-        store._refresh_hot_cache()
-        assert nid in store._hot_memories
-
-    def test_hot_cache_invalidated_on_write(self, store):
-        """Writing should mark hot cache for refresh."""
-        store._hot_cache_ts = time.monotonic()  # Set fresh
-        store.store(content="New memory triggers cache invalidation")
-        assert store._hot_cache_ts == 0.0  # Reset by _invalidate_query_cache
 
     def test_session_cache_cleared(self, store):
         """clear_session_cache removes entries for the session."""
@@ -162,18 +71,6 @@ class TestTieredCache:
         keys = list(store._query_cache.keys())
         assert len(keys) >= 1  # At least one cached
 
-    def test_hot_cache_size_limit(self, store):
-        """Hot cache should respect _HOT_CACHE_SIZE limit."""
-        # Store more than HOT_CACHE_SIZE memories
-        for i in range(60):
-            nid = store.store(content=f"Memory {i}: unique content for hot cache limit test item number {i}")
-            store._conn.execute(
-                "UPDATE memories SET access_count = ? WHERE node_id = ?",
-                (100 - i, nid),
-            )
-        store._conn.commit()
-        store._refresh_hot_cache()
-        assert len(store._hot_memories) <= _HOT_CACHE_SIZE
 
 
 # ============================================================================
@@ -457,16 +354,15 @@ class TestEngramIntegration:
 
     def test_schema_version_is_5(self, store):
         """SCHEMA_VERSION should be 8 after retrieval improvements."""
-        assert SCHEMA_VERSION == 16
+        assert SCHEMA_VERSION == 18
         row = store._conn.execute(
             "SELECT version FROM schema_version LIMIT 1"
         ).fetchone()
-        assert row[0] == 16
+        assert row[0] == 18
 
     def test_stats_tracking(self, store):
         """Engram stats should be tracked."""
         store.store(content="Memory for stats tracking test")
-        store._refresh_hot_cache()
         store.query("stats tracking test")
         # Stats dict should exist and have standard keys
         assert "queries" in store.stats

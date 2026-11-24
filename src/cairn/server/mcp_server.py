@@ -105,12 +105,32 @@ _SQLITE_EXECUTOR = ThreadPoolExecutor(
     thread_name_prefix="cairn-db",
 )
 
-# RSS memory watchdog threshold (bytes). Default 1 GB for stdio, 4 GB for HTTP daemon.
-# Override with CAIRN_RSS_LIMIT_MB env var. HTTP daemon serves 8-10 concurrent Claude
-# Code sessions; 2 GB is normal operating load. Self-killing at 2 GB is worse than
-# running hot — it breaks ALL connected sessions simultaneously.
-_RSS_LIMIT_DEFAULT = "8192" if _TRANSPORT == "http" else "1024"
+# RSS memory watchdog threshold. Override with CAIRN_RSS_LIMIT_MB.
+#
+# The limit must clear what the process needs just to start. Every server
+# preloads the embedder, and the default one (gte-modernbert-base, ONNX) peaks
+# at 1.2-1.6 GB RSS on its own. The stdio default used to be 1 GB — sized for
+# the 170 MB bge-small it replaced — so a stdio server exceeded its own limit
+# about 15 s after launch and exited: 4,093 self-kills on one machine, 76% of
+# all stdio starts in the last month measured.
+#
+# The HTTP daemon serves 8-10 concurrent sessions; 2 GB is normal operating
+# load, and self-killing there breaks every connected session at once.
+EMBEDDER_PEAK_RSS_MB = 1600
+
+
+def default_rss_limit_mb(transport: str) -> int:
+    return 8192 if transport == "http" else 3072
+
+
+_RSS_LIMIT_DEFAULT = str(default_rss_limit_mb(_TRANSPORT))
 _RSS_LIMIT_BYTES = int(os.environ.get("CAIRN_RSS_LIMIT_MB", _RSS_LIMIT_DEFAULT)) * 1024 * 1024
+
+# One shared daemon should keep its embedder warm: idle-unloading after 10
+# minutes (right for many small per-session processes) made the first hook
+# after any pause pay a 0.8 s+ model reload. embedding reads this at use.
+if _TRANSPORT == "http":
+    os.environ.setdefault("CAIRN_EMBED_IDLE_TIMEOUT_S", "43200")
 
 # Idle watchdog: exit after this many seconds without a tool call.
 # Override with CAIRN_IDLE_TIMEOUT env var. 0 = disabled.

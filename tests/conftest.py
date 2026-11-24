@@ -1,7 +1,17 @@
 """Cairn test configuration."""
 import os
 import sys
+import tempfile
 import pytest
+
+# The suite must never read or write the developer's real store. Many fixtures
+# set CAIRN_HOME to a tmp dir and then *pop* it on teardown, which used to drop
+# every later test back onto ~/.cairn (that is how eval fixtures and "Test
+# memory A" ended up in a production store). Pin a throwaway home before any
+# cairn module is imported, and re-pin it around every test (see
+# _never_touch_real_home below).
+_SESSION_CAIRN_HOME = tempfile.mkdtemp(prefix="cairn-test-home-")
+os.environ["CAIRN_HOME"] = _SESSION_CAIRN_HOME
 
 # A slow CI runner can idle-unload the embedding model mid-suite; a failed
 # reload under memory pressure degrades to hash embeddings and fails
@@ -12,6 +22,16 @@ from pathlib import Path
 # Ensure cairn package and hooks are importable
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).parent.parent / "hooks"))
+
+
+@pytest.fixture(autouse=True)
+def _never_touch_real_home():
+    """Re-pin the throwaway CAIRN_HOME whenever a fixture or test unset it."""
+    if not os.environ.get("CAIRN_HOME"):
+        os.environ["CAIRN_HOME"] = _SESSION_CAIRN_HOME
+    yield
+    if not os.environ.get("CAIRN_HOME"):
+        os.environ["CAIRN_HOME"] = _SESSION_CAIRN_HOME
 
 
 @pytest.fixture

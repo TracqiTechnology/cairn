@@ -193,3 +193,11 @@ __all__ = [
     "EVENT_TYPE_TTL",
     "STABLE_EVENT_TYPES",
 ]
+
+
+def all_tags(metadata) -> list:
+    """Every tag retrieval may match on: the caller's ``tags`` plus the
+    machine-extracted ``auto_tags`` (rows written before 2.3 hold both kinds
+    in ``tags``)."""
+    meta = metadata or {}
+    return [*(meta.get("tags") or []), *(meta.get("auto_tags") or [])]

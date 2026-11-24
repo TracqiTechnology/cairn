@@ -63,7 +63,6 @@ from cairn.bridge.ingest import (  # noqa: E402,F401
     _GO_CONTEXT_WORDS,
     _TAG_CONCEPTS,
     _CONCEPT_CANONICAL,
-    _CROSS_TYPE_SUPERSEDE,
 )
 
 

@@ -186,6 +186,66 @@ def _validate_memory_write(content: str, event_type: str, metadata: Any) -> tupl
 # card in handle_cairn_store below.
 
 
+_REQUIRABLE_STORE_FIELDS = ("event_type", "project", "entity_id", "tags")
+
+
+def _store_requirements() -> list:
+    """Fields every cairn_store must carry, from ``$CAIRN_HOME/config.json``::
+
+        {"store": {"require": ["project", "entity_id", "tags"]}}
+
+    Empty by default. A scoping contract that lives only in an agent's prompt
+    gets skipped now and then, and an unscoped memory is one no scoped query
+    returns; requiring the fields here turns the miss into an error the agent
+    can correct on the spot.
+    """
+    try:
+        home = Path(os.environ.get("CAIRN_HOME", str(Path.home() / ".cairn")))
+        section = (json.loads((home / "config.json").read_text()) or {}).get("store") or {}
+        return [f for f in (section.get("require") or []) if f in _REQUIRABLE_STORE_FIELDS]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def _missing_store_fields(required: list, arguments: dict, metadata: Any) -> list:
+    meta = metadata if isinstance(metadata, dict) else {}
+    present = {
+        "event_type": arguments.get("event_type") or meta.get("event_type"),
+        "project": arguments.get("project") or meta.get("project"),
+        "entity_id": arguments.get("entity_id") or meta.get("entity_id"),
+        "tags": meta.get("tags") or arguments.get("tags"),
+    }
+    return [field for field in required if not present.get(field)]
+
+
+def _store_requirement_error(missing_by_item: dict, required: list) -> dict:
+    where = "; ".join(
+        (f"{label}: " if label else "") + ", ".join(fields)
+        for label, fields in missing_by_item.items()
+    )
+    return mcp_error(
+        f"cairn_store rejected — this store requires {', '.join(required)} on every memory "
+        f"(config.json store.require). Missing: {where}. Nothing was stored; resend with e.g. "
+        "event_type='decision', project='<slug>', entity_id='<entity>', metadata={'tags': ['<tag>']}"
+    )
+
+
+def _normalize_batch_item(item: dict) -> dict:
+    """Give a batch item the same shape a single store gets: scope fields in
+    metadata and a real event type. Batch mode used to pass items straight to
+    the store, which wrote untyped rows scoped to the server's cwd."""
+    normalized = dict(item)
+    meta = dict(item.get("metadata") or {}) if isinstance(item.get("metadata"), dict) else {}
+    for field in ("event_type", "project", "entity_id"):
+        if item.get(field) and not meta.get(field):
+            meta[field] = item[field]
+    if item.get("tags") and not meta.get("tags"):
+        meta["tags"] = item["tags"]
+    meta.setdefault("event_type", "memory")
+    normalized["metadata"] = meta
+    return normalized
+
+
 async def handle_cairn_store(arguments: dict) -> dict:
     """Store a memory with optional type and metadata.
 
@@ -199,6 +259,17 @@ async def handle_cairn_store(arguments: dict) -> dict:
             return mcp_error("items must be a list")
         if not items:
             return mcp_response({"ids": [], "count": 0})
+        if not all(isinstance(item, dict) for item in items):
+            return mcp_error("every entry in items must be an object")
+        required = _store_requirements()
+        if required:
+            missing = {
+                f"items[{i}]": fields for i, item in enumerate(items)
+                if (fields := _missing_store_fields(required, item, item.get("metadata")))
+            }
+            if missing:
+                return _store_requirement_error(missing, required)
+        items = [_normalize_batch_item(item) for item in items]
         try:
             from cairn.bridge import batch_store
             result = batch_store(items)
@@ -213,6 +284,12 @@ async def handle_cairn_store(arguments: dict) -> dict:
         content = arguments.get("text", "").strip()
     if not content:
         return mcp_error("content (or text) is required")
+
+    required = _store_requirements()
+    if required:
+        missing = _missing_store_fields(required, arguments, arguments.get("metadata"))
+        if missing:
+            return _store_requirement_error({"": missing}, required)
 
     raw_event_type = arguments.get("event_type", "memory")
     raw_metadata = arguments.get("metadata", {})

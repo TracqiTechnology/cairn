@@ -9,7 +9,55 @@ from typing import Tuple
 
 logger = logging.getLogger("cairn.schema")
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 18
+
+
+def normalize_project_values(conn: sqlite3.Connection) -> int:
+    """Rewrite path-valued / aliased ``project`` values to canonical slugs.
+
+    Touches both the ``project`` column and ``metadata.project`` (retrieval
+    filters read either). Idempotent; returns the number of distinct values
+    rewritten. Requires the memories table to exist.
+    """
+    from cairn.project_scope import resolve_project
+
+    try:
+        raw_values = [r[0] for r in conn.execute(
+            "SELECT DISTINCT project FROM memories WHERE project IS NOT NULL AND project != ''"
+        )]
+    except sqlite3.OperationalError:
+        return 0  # fresh database: table not created yet
+    changed = 0
+    for raw in raw_values:
+        slug = resolve_project(raw)
+        if slug == raw:
+            continue
+        conn.execute("UPDATE memories SET project = ? WHERE project = ?", (slug or None, raw))
+        changed += 1
+    meta_values = [r[0] for r in conn.execute(
+        "SELECT DISTINCT json_extract(metadata, '$.project') FROM memories "
+        "WHERE json_valid(metadata) AND json_extract(metadata, '$.project') IS NOT NULL"
+    )]
+    for raw in meta_values:
+        if not isinstance(raw, str):
+            continue
+        slug = resolve_project(raw)
+        if slug == raw:
+            continue
+        if slug:
+            conn.execute(
+                "UPDATE memories SET metadata = json_set(metadata, '$.project', ?) "
+                "WHERE json_valid(metadata) AND json_extract(metadata, '$.project') = ?",
+                (slug, raw),
+            )
+        else:
+            conn.execute(
+                "UPDATE memories SET metadata = json_remove(metadata, '$.project') "
+                "WHERE json_valid(metadata) AND json_extract(metadata, '$.project') = ?",
+                (raw,),
+            )
+        changed += 1
+    return changed
 
 
 def init_schema(
@@ -338,6 +386,38 @@ def init_schema(
         c.commit()
         logger.info("Schema migrated v15 -> v16: two-column FTS (content, extracted_keywords)")
 
+    # v16 -> v17: project identity is a slug (cairn.project_scope). Earlier
+    # versions stored whatever the caller passed — a checkout path, a worktree
+    # path, or the daemon's cwd ("/") — none of which can equal the slug a
+    # scoped query resolves to, so those rows were invisible to it.
+    current_version = c.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+    if current_version and current_version[0] < 17:
+        try:
+            changed = normalize_project_values(c)
+        except sqlite3.OperationalError as e:
+            changed = 0
+            logger.debug("v17 project normalization skipped: %s", e)
+        c.execute("UPDATE schema_version SET version = 17")
+        c.commit()
+        logger.info("Schema migrated v16 -> v17: %d project value(s) normalized to slugs", changed)
+
+    # v17 -> v18: query_log records WHERE a query ran and WHAT was shown.
+    # Ambient surfacing logged only its query text, so a scope bug that hid
+    # every project memory from the hook was invisible in the log.
+    current_version = c.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+    if current_version and current_version[0] < 18:
+        try:
+            existing = {row[1] for row in c.execute("PRAGMA table_info(query_log)")}
+            if existing and "project" not in existing:
+                c.execute("ALTER TABLE query_log ADD COLUMN project TEXT")
+            if existing and "surfaced_ids" not in existing:
+                c.execute("ALTER TABLE query_log ADD COLUMN surfaced_ids TEXT")
+        except sqlite3.OperationalError as e:
+            logger.debug("v18 query_log columns skipped: %s", e)
+        c.execute("UPDATE schema_version SET version = 18")
+        c.commit()
+        logger.info("Schema migrated v17 -> v18: query_log.project, query_log.surfaced_ids")
+
     # ----------------------------------------------------------------
     # Table definitions (idempotent CREATE IF NOT EXISTS)
     # ----------------------------------------------------------------
@@ -488,7 +568,9 @@ def init_schema(
             surfacing_context TEXT,
             session_id TEXT,
             result_count INTEGER,
-            top_score REAL
+            top_score REAL,
+            project TEXT,
+            surfaced_ids TEXT
         )
     """)
     c.execute("CREATE INDEX IF NOT EXISTS idx_query_log_ts ON query_log(ts)")

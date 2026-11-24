@@ -19,7 +19,6 @@ from cairn.schema import init_schema as _init_schema_fn
 from ._types import (
     EMBEDDING_DIM,
     MemoryResult,
-    _HOT_CACHE_SIZE,
 )
 
 logger = logging.getLogger("cairn.sqlite_store")
@@ -437,11 +436,8 @@ class SQLiteStoreBase:
         self._consolidation_history: list = []
 
         # Engram-inspired caches (#2)
-        self._hot_memories: Dict[str, MemoryResult] = {}
-        self._hot_cache_ts: float = 0.0
         self._session_cache: Dict[str, List[MemoryResult]] = {}
         self._prefetch_cache: Dict[str, List[MemoryResult]] = {}
-        self._refresh_hot_cache()
 
         # Background threads spawned by bridge helpers (auto-relate,
         # entity-extraction). close() joins these with a timeout to prevent
@@ -778,7 +774,6 @@ class SQLiteStoreBase:
             self._query_cache.clear()
             self._session_cache.clear()
             self._prefetch_cache.clear()
-        self._hot_cache_ts = 0.0  # Force hot cache refresh on next query (#2)
 
     def _record_timing(self, op_name: str, duration_ms: float) -> None:
         """Record operation latency for agency tax tracking."""
@@ -865,31 +860,6 @@ class SQLiteStoreBase:
             stats_path.write_text(json.dumps(self.stats))
         except (OSError, TypeError) as e:
             logger.debug("Stats save failed: %s", e)
-
-    # ------------------------------------------------------------------
-    # Engram-inspired hot cache
-    # ------------------------------------------------------------------
-
-    def _refresh_hot_cache(self) -> None:
-        """Refresh the hot memory cache (#2) with top memories by access_count."""
-        try:
-            rows = self._conn.execute(
-                """SELECT node_id, content, metadata, created_at,
-                          access_count, last_accessed, ttl_seconds
-                   FROM memories WHERE access_count > 0
-                     AND json_extract(metadata, '$.superseded') IS NULL
-                   ORDER BY access_count DESC LIMIT ?""",
-                (_HOT_CACHE_SIZE,),
-            ).fetchall()
-            new_hot: Dict[str, MemoryResult] = {}
-            for row in rows:
-                result = self._row_to_result(row)
-                if not result.is_expired():
-                    new_hot[result.id] = result
-            self._hot_memories = new_hot
-            self._hot_cache_ts = _time.monotonic()
-        except Exception as e:
-            logger.debug("Hot cache refresh failed: %s", e)
 
     def register_background_thread(self, t: threading.Thread) -> None:
         """Track a background thread that holds a reference to this store.
