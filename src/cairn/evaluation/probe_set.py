@@ -123,19 +123,93 @@ def generate_divergent_query(content: str, max_overlap: float = 0.5) -> Optional
     return None
 
 
-def judge_grade(query: str, content: str) -> Optional[int]:
-    """Judge (query, memory) relevance 0-3 via the configured LLM provider.
+# The rubric of _JUDGE_PROMPT as a decision question: one option per grade.
+_JUDGE_BANDS = [
+    "Not relevant at all",
+    "Tangentially related",
+    "Relevant (partially answers or provides useful context)",
+    "Highly relevant (directly answers the query)",
+]
+_JUDGE_DECISION_INSTRUCTIONS = "Rate the relevance of the retrieved memory to the query."
 
-    Returns None on provider failure (caller decides how to handle).
+
+def judge_backend() -> Dict[str, str]:
+    """Which judge grades this run: a decision model when one is configured
+    (see ``cairn.llm.llm_decide``), otherwise the provider's fast text model."""
+    from cairn import llm
+
+    model = llm.decision_model()
+    if model:
+        return {"backend": "decision", "model": model}
+    provider = os.environ.get("CAIRN_LLM_PROVIDER", "anthropic")
+    return {"backend": "text",
+            "model": os.environ.get("CAIRN_LLM_MODEL_FAST") or llm.get_model_map().get(provider, {}).get("fast", "")}
+
+
+def judge_pair(query: str, content: str) -> Optional[Tuple[int, Optional[float]]]:
+    """Judge (query, memory) relevance. Returns (grade 0-3, confidence or None),
+    or None when the judge gave no usable answer.
+
+    One judge grades a whole probe set: a pair the decision model could not
+    grade is NOT handed to the text model. An answer key written by two
+    graders with different habits is worse than a slightly smaller one.
     """
+    from cairn import llm
+
+    if llm.decision_model():
+        decision = llm.llm_decide(
+            f"Query: {query}\n\nRetrieved memory:\n{content[:600]}",
+            _JUDGE_DECISION_INSTRUCTIONS,
+            _JUDGE_BANDS,
+            timeout=15.0,
+        )
+        if decision is None:
+            return None
+        return min(3, max(0, decision.grade)), decision.confidence
+
     text = _llm(
         _JUDGE_PROMPT.format(query=query, content=content[:600]),
         _JUDGE_SYSTEM,
         max_tokens=5,
     ).strip()
     if text and text[0].isdigit():
-        return min(3, max(0, int(text[0])))
+        return min(3, max(0, int(text[0]))), None
     return None
+
+
+def judge_grade(query: str, content: str) -> Optional[int]:
+    """Judge (query, memory) relevance 0-3 via the configured judge.
+
+    Returns None on provider failure (caller decides how to handle).
+    """
+    judged = judge_pair(query, content)
+    return None if judged is None else judged[0]
+
+
+def _judge_pool(store, query: str, candidate_ids: List[str]) -> Optional[Tuple[Dict[str, int], Dict[str, float]]]:
+    """Grade every candidate for one query. None if any pair went ungraded —
+    a probe with a hole in its answer key is not a probe."""
+    qrels: Dict[str, int] = {}
+    confidence: Dict[str, float] = {}
+    for cid in candidate_ids:
+        node = store.get_node(cid)
+        if node is None:
+            continue
+        judged = judge_pair(query, node.content)
+        if judged is None:
+            return None
+        qrels[cid] = judged[0]
+        if judged[1] is not None:
+            confidence[cid] = round(judged[1], 3)
+    return qrels, confidence
+
+
+def _freeze(payload: Dict[str, Any], out_path: str) -> Dict[str, Any]:
+    blob = json.dumps(payload["probes"], sort_keys=True).encode()
+    payload["content_sha256"] = hashlib.sha256(blob).hexdigest()
+    Path(out_path).write_text(json.dumps(payload, indent=2))
+    payload["path"] = out_path
+    return payload
 
 
 def _pool_candidates(store, query: str, seed_id: str, top_k: int,
@@ -229,33 +303,29 @@ def build_probe_set(
                 query, overlap = gen
 
             candidate_ids = _pool_candidates(store, query, mem["id"], top_k, negatives, rng)
-            qrels: Dict[str, int] = {}
-            for cid in candidate_ids:
-                node = store.get_node(cid)
-                if node is None:
-                    continue
-                grade = judge_grade(query, node.content)
-                if grade is None:
-                    skipped.append({"id": mem["id"], "reason": "judge_failed"})
-                    qrels = {}
-                    break
-                qrels[cid] = grade
-
+            judged = _judge_pool(store, query, candidate_ids)
+            if judged is None:
+                skipped.append({"id": mem["id"], "reason": "judge_failed"})
+                continue
+            qrels, confidence = judged
             if not qrels:
                 continue
             if max(qrels.values()) < 2:
                 skipped.append({"id": mem["id"], "reason": "no_relevant_in_pool"})
                 continue
 
+            meta = {
+                "seed_memory_id": mem["id"],
+                "event_type_hint": mem["event_type"],
+                "lexical_overlap": round(overlap, 3),
+            }
+            if confidence:
+                meta["judge_confidence"] = confidence
             probes.append(ProbeV2(
                 query_text=query,
                 method="query-log-replay" if from_query_log else "llm-divergent",
                 qrels=qrels,
-                meta={
-                    "seed_memory_id": mem["id"],
-                    "event_type_hint": mem["event_type"],
-                    "lexical_overlap": round(overlap, 3),
-                },
+                meta=meta,
             ))
 
         store_rows = store.node_count()
@@ -266,11 +336,10 @@ def build_probe_set(
             "requested_size": size,
             "probe_count": len(probes),
             "store_rows": store_rows,
+            "judge": judge_backend(),
             "skipped": skipped,
             "probes": [asdict(p) for p in probes],
         }
-        blob = json.dumps(payload["probes"], sort_keys=True).encode()
-        payload["content_sha256"] = hashlib.sha256(blob).hexdigest()
 
         if out_path is None:
             from cairn.paths import cairn_home
@@ -279,14 +348,73 @@ def build_probe_set(
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
             out_path = str(eval_dir / f"probes-v2-{stamp}-s{seed}.json")
 
-        Path(out_path).write_text(json.dumps(payload, indent=2))
-        payload["path"] = out_path
-        return payload
+        return _freeze(payload, out_path)
     finally:
         if prev_qlog is None:
             os.environ.pop("CAIRN_QUERY_LOG", None)
         else:
             os.environ["CAIRN_QUERY_LOG"] = prev_qlog
+
+
+def rejudge_probe_set(store, path: str, out_path: Optional[str] = None) -> Dict[str, Any]:
+    """Re-grade a frozen probe set with the currently configured judge.
+
+    The questions and candidate pools stay exactly as they were; only the
+    answer key is rewritten. That is how a store moves to a better judge
+    without throwing away its questions — and it lets two judges be compared
+    on identical probes. Writes a NEW file next to the original (the judge's
+    name in it) and leaves the original untouched.
+
+    Pass a SNAPSHOT store, as for :func:`build_probe_set`. Candidates that no
+    longer exist drop out of the pool; a probe loses its place if any pair
+    goes ungraded or if nothing in its pool is relevant under the new judge.
+    """
+    source = json.loads(Path(path).read_text())
+    if source.get("version") != PROBE_SET_VERSION:
+        raise ValueError(f"probe set version {source.get('version')} != expected {PROBE_SET_VERSION}")
+
+    probes: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, str]] = []
+    for probe in source.get("probes", []):
+        meta = dict(probe.get("meta") or {})
+        probe_id = meta.get("seed_memory_id") or probe["query_text"][:60]
+        judged = _judge_pool(store, probe["query_text"], list(probe.get("qrels") or {}))
+        if judged is None:
+            skipped.append({"id": probe_id, "reason": "judge_failed"})
+            continue
+        qrels, confidence = judged
+        if not qrels or max(qrels.values()) < 2:
+            skipped.append({"id": probe_id, "reason": "no_relevant_in_pool"})
+            continue
+        meta.pop("judge_confidence", None)
+        if confidence:
+            meta["judge_confidence"] = confidence
+        probes.append({"query_text": probe["query_text"], "method": probe.get("method", "unknown"),
+                       "qrels": qrels, "meta": meta})
+
+    judge = judge_backend()
+    payload = {
+        "version": PROBE_SET_VERSION,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "seed": source.get("seed"),
+        "requested_size": source.get("requested_size"),
+        "probe_count": len(probes),
+        "store_rows": store.node_count(),
+        "judge": judge,
+        "rejudged_from": {
+            "path": Path(path).name,
+            "content_sha256": source.get("content_sha256"),
+            "judge": source.get("judge"),
+            "probe_count": len(source.get("probes", [])),
+        },
+        "skipped": skipped,
+        "probes": probes,
+    }
+    if out_path is None:
+        stem = Path(path).stem
+        label = re.sub(r"[^A-Za-z0-9.]+", "-", judge.get("model") or judge["backend"]).strip("-")
+        out_path = str(Path(path).with_name(f"{stem}-{label}.json"))
+    return _freeze(payload, out_path)
 
 
 def load_probe_set(path: str) -> Tuple[List[ProbeV2], Dict[str, Any]]:

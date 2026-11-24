@@ -223,6 +223,8 @@ CAIRN_LLM_PROVIDER=deepinfra DEEPINFRA_API_KEY=...
 
 Built-in: `anthropic` (default), `openai`, `gemini`, `mistral`, `deepinfra`, `groq`, `together`, `fireworks`, `openrouter`, `xai`, `ollama` (local), plus `openai_compat` (set `CAIRN_LLM_BASE_URL`) for anything else. Pick a specific model with `CAIRN_LLM_MODEL_FAST`/`_STANDARD`. With no key these features simply no-op. Core memory is unaffected, and nothing about your store leaves the machine. `cairn doctor` shows the resolved provider and whether a key is set.
 
+Probe sets can be graded by a **decision model** instead of a text model: it answers "how relevant is this memory to this query" with a probability per grade rather than a written digit, so the answer key is identical on every run and each grade carries a confidence. Set `CAIRN_LLM_MODEL_DECISION=gemini-decision-1` (or `{"llm": {"decision_model": "gemini-decision-1"}}` in `config.json`) and `cairn eval-retrieval --build-probes` uses it; `cairn eval-retrieval --rejudge <set.json>` re-grades an existing set's questions with it. On 60 hand-labelled pairs it matched the text judge's accuracy (0.65 vs 0.68) at about a third of the cost. Nothing on a write or query path calls it.
+
 A free-tier key works if calls are paced: set `CAIRN_LLM_MAX_RPM` below the provider's per-minute limit (Gemini's free tier allows 15 requests/minute on flash-lite). A provider that stops answering is logged at WARNING and reported by `cairn doctor`; it never fails silently.
 
 ## Configuration

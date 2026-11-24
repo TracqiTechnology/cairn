@@ -16,6 +16,8 @@ scored against THOSE, never the probe set's own silver grades.
     # (hand-label candidates.jsonl -> gold.jsonl)
     CAIRN_LLM_PROVIDER=openrouter python scripts/llm_provider_bench.py run \
         --label gemini-2.5-flash --model google/gemini-2.5-flash
+    CAIRN_LLM_PROVIDER=gemini python scripts/llm_provider_bench.py run \
+        --label gemini-decision-1 --decision-model gemini-decision-1
     python scripts/llm_provider_bench.py score
 """
 
@@ -104,6 +106,12 @@ def cmd_run(args) -> None:
     if args.model:
         os.environ["CAIRN_LLM_MODEL_FAST"] = args.model
     resolved_model = os.environ.get("CAIRN_LLM_MODEL_FAST", "(default)")
+    # judge_grade uses a decision model when one is configured (config.json
+    # included). A run benchmarks exactly one judge: the named decision model,
+    # or — with the decision judge switched off — the text model above.
+    os.environ["CAIRN_LLM_MODEL_DECISION"] = args.decision_model
+    if args.decision_model:
+        resolved_model = args.decision_model
 
     # Fail fast: one probe call must return a usable grade.
     probe = judge_grade(gold[0]["query"], gold[0]["content"])
@@ -177,7 +185,10 @@ def cmd_score(args) -> None:
         r2 = {r["id"]: r["grade"] for r in recs if r["run"] == 2}
         graded = [i for i in gold if r1.get(i) is not None]
         n = len(graded) or 1
-        exact = sum(1 for i in graded if r1[i] == gold[i]) / n
+        # Accuracy over ALL gold pairs: a pair the model returned nothing for
+        # is a wrong answer. (Scored over answered pairs only, a reasoning
+        # model that came back empty on 90% of calls once topped this table.)
+        exact = sum(1 for i in graded if r1[i] == gold[i]) / (len(gold) or 1)
         mae = sum(abs(r1[i] - gold[i]) for i in graded) / n
         bad = sum(1 for i in graded if abs(r1[i] - gold[i]) >= 2) / n
         both = [i for i in gold if r1.get(i) is not None and r2.get(i) is not None]
@@ -196,16 +207,17 @@ def cmd_score(args) -> None:
             cost_1k = (avg_in * pk[0] + avg_out * pk[1]) * 1000
         rows.append({
             "label": d["label"], "model": d.get("model"), "accuracy": round(exact, 3),
+            "answered": round(len(graded) / (len(gold) or 1), 3),
             "mae": round(mae, 3), "bad_miss": round(bad, 3), "self_consistency": round(consist, 3),
             "parse_fail": round(fails, 3), "p50_ms": round(p50, 0),
             "cost_per_1k": round(cost_1k, 3) if cost_1k is not None else None,
         })
 
     rows.sort(key=lambda r: (-r["accuracy"], r["mae"]))
-    print(f"\n{'model':32} {'acc':>6} {'MAE':>6} {'bad':>6} {'consist':>8} {'p50ms':>7} {'$/1k':>8}")
+    print(f"\n{'model':32} {'acc':>6} {'answered':>8} {'MAE':>6} {'bad':>6} {'consist':>8} {'p50ms':>7} {'$/1k':>8}")
     for r in rows:
         c = f"{r['cost_per_1k']:.3f}" if r["cost_per_1k"] is not None else "—"
-        print(f"{r['label']:32} {r['accuracy']:>6} {r['mae']:>6} {r['bad_miss']:>6} "
+        print(f"{r['label']:32} {r['accuracy']:>6} {r['answered']:>8} {r['mae']:>6} {r['bad_miss']:>6} "
               f"{r['self_consistency']:>8} {int(r['p50_ms']):>7} {c:>8}")
     with open(BENCH / "ranking.json", "w") as f:
         json.dump(rows, f, indent=1)
@@ -223,6 +235,8 @@ def main() -> None:
     r = sub.add_parser("run")
     r.add_argument("--label", required=True)
     r.add_argument("--model", default="")
+    r.add_argument("--decision-model", default="",
+                   help="benchmark a decision model as the judge (e.g. gemini-decision-1) instead of a text model")
     r.set_defaults(func=cmd_run)
     sc = sub.add_parser("score")
     sc.set_defaults(func=cmd_score)
