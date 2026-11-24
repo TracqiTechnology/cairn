@@ -2956,6 +2956,33 @@ def cmd_eval_retrieval(args):
             sys.exit(1)
         return
 
+    rejudge_path = getattr(args, "rejudge", None)
+    if rejudge_path:
+        from cairn.evaluation.retrieval_eval import snapshot_db
+        from cairn.evaluation.probe_set import judge_backend, rejudge_probe_set
+        from cairn.sqlite_store import SQLiteStore
+
+        live = CAIRN_DIR / "cairn.db"
+        if not live.exists():
+            print("No cairn.db found — nothing to judge against.")
+            sys.exit(1)
+        judge = judge_backend()
+        snap = snapshot_db(str(live))
+        print(f"Re-judging {rejudge_path} with {judge['backend']} judge {judge['model']} "
+              f"against snapshot {snap}...")
+        store = SQLiteStore(db_path=snap)
+        try:
+            payload = rejudge_probe_set(store, rejudge_path)
+        finally:
+            store.close()
+        print(f"Probe set: {payload['path']}")
+        print(f"  probes: {payload['probe_count']} of {payload['rejudged_from']['probe_count']}  "
+              f"skipped: {len(payload['skipped'])}  sha: {payload['content_sha256'][:12]}")
+        if payload["probe_count"] == 0:
+            print("  WARNING: 0 probes survived — is the judge reachable? (see `cairn doctor`)")
+            sys.exit(1)
+        return
+
     probes_path = getattr(args, "probes", None)
     if probes_path:
         from cairn.evaluation.retrieval_eval import (
@@ -3224,6 +3251,8 @@ def main():
     eval_parser.add_argument("--probes", help="Run eval v2 against a frozen probe-set JSON (provider-free)")
     eval_parser.add_argument("--from-query-log", action="store_true",
                              help="With --build-probes: source topics from real logged queries (replay)")
+    eval_parser.add_argument("--rejudge", metavar="PROBES",
+                             help="Re-grade a frozen probe set with the configured judge (same questions, new answer key)")
     eval_parser.add_argument("--ab", metavar="VAR=VAL_A|VAL_B",
                              help="Paired A/B over one env knob on the probe set "
                                   "(e.g. CAIRN_CROSS_ENCODER=1|0) + sign test")

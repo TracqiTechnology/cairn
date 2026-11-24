@@ -46,6 +46,14 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   none of 8 sampled were real, and each dropped a memory from surfaced packets.
 
 ### Added
+- Decision-model judge for probe sets (`CAIRN_LLM_MODEL_DECISION` or
+  `config.json` `llm.decision_model`; Gemini's `gemini-decision-1` is
+  supported). A decision model returns a probability per grade, so the answer
+  key is deterministic and carries a confidence per pair. Probe sets record
+  which judge wrote them, and `cairn eval-retrieval --rejudge <set.json>`
+  re-grades an existing set's questions with the configured judge.
+- `scripts/llm_provider_bench.py`: `--decision-model`, and accuracy is now
+  over all gold pairs (an unanswered pair is a wrong answer).
 - Weekly `eval` and `doctor` maintenance jobs, and store-health checks
   (provider health, enrichment backlog, surfacing scope, supersession rate)
   shared with `cairn doctor`.

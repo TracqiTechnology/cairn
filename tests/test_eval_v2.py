@@ -235,7 +235,7 @@ def test_build_probes_from_query_log(store, monkeypatch):
     store._conn.execute(
         "INSERT INTO query_log (ts, query_text, result_count, top_score) VALUES ('2026-07-21T00:00:00', 'kalman filter noise tuning', 1, 0.9)")
     store._commit()
-    monkeypatch.setattr(ps, "judge_grade", lambda q, c: 3)
+    monkeypatch.setattr(ps, "judge_pair", lambda q, c: (3, None))
     payload = ps.build_probe_set(store, size=5, out_path=str(__import__('tempfile').mktemp()), from_query_log=True)
     assert payload["probe_count"] == 1
     assert payload["probes"][0]["method"] == "query-log-replay"

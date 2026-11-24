@@ -27,8 +27,12 @@ import logging
 import os
 import threading
 import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Dict, List, Optional
 
 logger = logging.getLogger("cairn.llm")
 
@@ -232,6 +236,8 @@ _PROVIDERS: dict[str, dict] = {
                "fast": "gpt-4o-mini", "standard": "gpt-4o"},
     "gemini": {"sdk": "openai", "key_env": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+               # Decision models live on their own endpoint (see llm_decide).
+               "decisions_url": "https://generativelanguage.googleapis.com/v1beta/decisions",
                # flash-lite is the measured fit for Cairn's terse LLM jobs: on the
                # 2026-11 bench 3.5-flash-lite graded 60 gold pairs at 0.65 accuracy /
                # 0.38 MAE (2.5-flash-lite: 0.68 / 0.37) and returned valid output on
@@ -544,3 +550,126 @@ def gpt_complete(
     except Exception as e:
         logger.debug("GPT consultation failed (%s): %s", resolved_model, e)
         return ""
+
+
+# ---------------------------------------------------------------------------
+# Decision models. A decision model does not write text: it reads an input and
+# answers a typed question with a probability for each option. For grading —
+# "how relevant is this memory to this query, 0-3" — that buys three things a
+# text model asked to "respond with a single digit" cannot give:
+#
+#   * the same answer every time (on 60 hand-labelled pairs gemini-3.5-flash-lite
+#     changed its own grade on 12% of them between two runs; gemini-decision-1
+#     on none),
+#   * a confidence that means something (at >= 0.8 it was right on 16 of 16),
+#   * no parsing, and no reasoning budget to run out of.
+#
+# Accuracy against the hand labels was the same within noise (0.65 vs 0.68),
+# at roughly a third of the cost and under half the latency.
+#
+# Opt-in: name a model in CAIRN_LLM_MODEL_DECISION or config.json
+# {"llm": {"decision_model": "gemini-decision-1"}}. Only the probe-set judge
+# uses it; nothing on a write or query path calls a decision model.
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Decision:
+    """A decision model's answer to one scored question."""
+    score: float                       # expected position on the criteria scale
+    grade: int                         # the most probable option (index into criteria)
+    confidence: float                  # that option's probability
+    probabilities: Dict[int, float]    # option index -> probability
+
+
+def decision_model() -> str:
+    """The configured decision model, or "" when decision judging is off.
+
+    ``CAIRN_LLM_MODEL_DECISION`` wins when set — including set to the empty
+    string, which switches a config-file default off (the provider benchmark
+    uses that to force the text judge). Otherwise config.json's
+    ``llm.decision_model``.
+    """
+    if "CAIRN_LLM_MODEL_DECISION" in os.environ:
+        return os.environ["CAIRN_LLM_MODEL_DECISION"].strip()
+    try:
+        home = Path(os.environ.get("CAIRN_HOME", str(Path.home() / ".cairn")))
+        section = (json.loads((home / "config.json").read_text()) or {}).get("llm") or {}
+        return str(section.get("decision_model") or "").strip()
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def llm_decide(
+    input_text: str,
+    instructions: str,
+    criteria: List[str],
+    *,
+    timeout: float = 15.0,
+) -> Optional[Decision]:
+    """Ask the configured decision model one scored question about *input_text*.
+
+    *criteria* are the options, lowest first; the answer is a position on that
+    scale. Returns None when no decision model is configured, the provider has
+    no decisions endpoint, there is no key, or the call fails. A failed call
+    is recorded like any other LLM failure (WARNING + llm-health.json).
+    """
+    provider = os.environ.get("CAIRN_LLM_PROVIDER", "anthropic")
+    spec = _PROVIDERS.get(provider) or {}
+    model = decision_model()
+    url = os.environ.get("CAIRN_LLM_DECISIONS_URL") or spec.get("decisions_url")
+    api_key = _get_api_key(provider) if provider in _PROVIDERS else ""
+    if not (model and url and api_key):
+        return None
+
+    if not _pace():
+        _record_failure(provider, model, "local rate limit",
+                        f"more than {_MAX_QUEUE_S:.0f}s of calls queued under CAIRN_LLM_MAX_RPM")
+        return None
+
+    body = {
+        "model": model if model.startswith("models/") else f"models/{model}",
+        "input": input_text,
+        "questions": {"q": {"type": "score", "instructions": instructions, "criteria": list(criteria)}},
+    }
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"),
+        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8", "replace")).get("error", {}).get("message", "")
+        except Exception:
+            detail = ""
+        _record_failure(provider, model, f"HTTP {e.code}", detail or str(e.reason))
+        return None
+    except Exception as e:
+        _record_failure(provider, model, type(e).__name__, str(e))
+        return None
+
+    try:
+        answer = payload["answers"]["q"]
+        probabilities = {int(option): float(p) for option, p in answer["probabilities"].items()}
+        grade = max(sorted(probabilities), key=lambda option: probabilities[option])
+        decision = Decision(
+            score=float(answer.get("score", grade)),
+            grade=grade,
+            confidence=float(answer.get("confidence", probabilities[grade])),
+            probabilities=probabilities,
+        )
+    except (KeyError, TypeError, ValueError) as e:
+        _record_failure(provider, model, "malformed decision", f"{type(e).__name__}: {e}")
+        return None
+
+    try:
+        _last_usage.update({
+            "input_tokens": (payload.get("usage") or {}).get("total_input_tokens"),
+            "output_tokens": 0,
+            "model": model,
+        })
+    except Exception:
+        pass
+    _record_success(provider, model)
+    return decision
