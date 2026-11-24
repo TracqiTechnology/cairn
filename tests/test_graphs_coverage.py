@@ -137,7 +137,7 @@ class TestMaybeUnloadModel:
         now = time.monotonic()
         # The suite pins the idle window high (conftest) so real runs never
         # unload mid-suite; this test owns the window it is testing.
-        monkeypatch.setattr(graphs, "_IDLE_TIMEOUT_S", 600)
+        monkeypatch.setenv("CAIRN_EMBED_IDLE_TIMEOUT_S", "600")  # read at use
         monkeypatch.setattr(graphs, "_EMBEDDING_MODEL", "fake-model")
         monkeypatch.setattr(graphs, "_EMBEDDING_BACKEND", "onnx")
         monkeypatch.setattr(graphs, "_LAST_EMBED_TIME", now - 700)  # > 600s idle

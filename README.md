@@ -223,6 +223,27 @@ CAIRN_LLM_PROVIDER=deepinfra DEEPINFRA_API_KEY=...
 
 Built-in: `anthropic` (default), `openai`, `gemini`, `mistral`, `deepinfra`, `groq`, `together`, `fireworks`, `openrouter`, `xai`, `ollama` (local), plus `openai_compat` (set `CAIRN_LLM_BASE_URL`) for anything else. Pick a specific model with `CAIRN_LLM_MODEL_FAST`/`_STANDARD`. With no key these features simply no-op. Core memory is unaffected, and nothing about your store leaves the machine. `cairn doctor` shows the resolved provider and whether a key is set.
 
+A free-tier key works if calls are paced: set `CAIRN_LLM_MAX_RPM` below the provider's per-minute limit (Gemini's free tier allows 15 requests/minute on flash-lite). A provider that stops answering is logged at WARNING and reported by `cairn doctor`; it never fails silently.
+
+## Configuration
+
+`~/.cairn/config.json` is optional. The keys that matter:
+
+```json
+{
+  "projects": {
+    "paths":   {"~/android/Fleet": "fleet-android", "~/ios/Fleet": "fleet-ios"},
+    "aliases": {"old-name": "new-name"}
+  },
+  "store":   {"require": ["project", "entity_id", "tags"]},
+  "surface": {"limit": 3, "relevance_floor": 0.30, "max_block_chars": 600, "budget_ms": 800}
+}
+```
+
+- **projects**: a memory's project is a slug, one per repository. A working directory resolves to its repository (linked worktrees roll up to the main checkout) and then to the directory's lower-cased name; `paths` overrides that for a checkout whose directory name is not its slug, `aliases` folds a legacy slug into its successor.
+- **store.require**: fields every `cairn_store` must carry. A missing field is an error the agent can correct, instead of a memory no scoped query will return.
+- **surface**: budgets for the ambient hook. `budget_ms` caps how long an edit waits; a slower result is delivered with the next edit in the same session.
+
 ## Provenance
 
 Cairn began as a fork of [omega-memory](https://github.com/omega-memory/omega-memory) v1.5.5 (Apache-2.0; see `LICENSE` and `NOTICE`, both retained). It is independently maintained and has diverged substantially.
