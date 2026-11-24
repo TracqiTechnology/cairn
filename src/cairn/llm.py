@@ -22,9 +22,13 @@ Cairn's core memory works unchanged.
 """
 
 import concurrent.futures
+import json
 import logging
 import os
 import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
 
 logger = logging.getLogger("cairn.llm")
 
@@ -38,6 +42,168 @@ _client_lock = threading.Lock()
 # response.usage. This only stores a small dict; nothing on the hot path reads
 # it, so it adds no cost to normal operation.
 _last_usage: dict = {}
+
+
+# ---------------------------------------------------------------------------
+# Health. A configured provider that stops answering must be LOUD: every LLM
+# feature here is fail-open by design (callers get ""), which is exactly how a
+# rejected key once turned enrichment, rollups and session digests into
+# month-long silent no-ops. Failures are logged at WARNING (rate-limited so a
+# dead provider cannot flood the log) and mirrored to $CAIRN_HOME/llm-health.json
+# for `cairn doctor` and for processes that do not share the daemon's env.
+# ---------------------------------------------------------------------------
+_WARN_INTERVAL_S = 600.0
+_health_lock = threading.Lock()
+_health: dict = {}
+_last_warned: dict = {}      # (provider, model, kind) -> monotonic time of last WARNING
+_suppressed: dict = {}       # (provider, model, kind) -> failures since that WARNING
+_last_health_write = 0.0
+
+# Client-side rate limit (CAIRN_LLM_MAX_RPM). Free tiers cap requests per
+# minute; a 50-row enrichment batch fired back-to-back loses most of its calls
+# to 429s. A caller that would have to queue longer than _MAX_QUEUE_S gives up.
+_pace_lock = threading.Lock()
+_next_slot = 0.0
+_MAX_QUEUE_S = 90.0
+
+
+def _blank_health() -> dict:
+    return {"status": "unknown", "consecutive_failures": 0, "total_failures": 0,
+            "last_success_at": None, "last_failure_at": None, "last_error": None,
+            "provider": None, "model": None}
+
+
+def _health_path() -> Path:
+    return Path(os.environ.get("CAIRN_HOME", str(Path.home() / ".cairn"))) / "llm-health.json"
+
+
+def reset_health() -> None:
+    """Forget in-memory health and pacing state. Used by tests."""
+    global _next_slot, _last_health_write
+    with _health_lock:
+        _health.clear()
+        _last_warned.clear()
+        _suppressed.clear()
+        _last_health_write = 0.0
+    with _pace_lock:
+        _next_slot = 0.0
+
+
+def get_health() -> dict:
+    """Current LLM health for this process ({} fields zeroed when nothing ran)."""
+    with _health_lock:
+        return {**_blank_health(), **_health}
+
+
+def read_health_file() -> dict:
+    """Health last written by ANY process (the daemon, usually). {} if none."""
+    try:
+        return json.loads(_health_path().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_health_locked(force: bool = False) -> None:
+    global _last_health_write
+    now = time.monotonic()
+    if not force and now - _last_health_write < 60.0:
+        return
+    _last_health_write = now
+    try:
+        path = _health_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({**_blank_health(), **_health}, indent=1))
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.debug("could not write llm-health.json: %s", e)
+
+
+def _redact(text: str, provider: str) -> str:
+    key = _get_api_key(provider)
+    if key and len(key) >= 8:
+        text = text.replace(key, "<redacted>")
+    return " ".join(text.split())[:300]
+
+
+def _record_success(provider: str, model: str) -> None:
+    with _health_lock:
+        was_failing = _health.get("status") == "failing"
+        failures = _health.get("consecutive_failures", 0)
+        _health.update({
+            "status": "ok", "consecutive_failures": 0, "provider": provider, "model": model,
+            "last_success_at": datetime.now(timezone.utc).isoformat(),
+        })
+        _health.setdefault("total_failures", 0)
+        first = _last_health_write == 0.0  # nothing on disk from this process yet
+        if was_failing:
+            _last_warned.clear()
+            _suppressed.clear()
+        _write_health_locked(force=was_failing or first)
+    if was_failing:
+        logger.warning("LLM recovered (%s, %s) after %d failed call(s)", provider, model, failures)
+
+
+def _record_failure(provider: str, model: str, kind: str, detail: str) -> None:
+    detail = _redact(detail, provider)
+    signature = (provider, model, kind)
+    now = time.monotonic()
+    with _health_lock:
+        was_ok = _health.get("status") != "failing"
+        _health.update({
+            "status": "failing", "provider": provider, "model": model,
+            "consecutive_failures": _health.get("consecutive_failures", 0) + 1,
+            "total_failures": _health.get("total_failures", 0) + 1,
+            "last_failure_at": datetime.now(timezone.utc).isoformat(),
+            "last_error": f"{kind}: {detail}" if detail else kind,
+        })
+        failures = _health["consecutive_failures"]
+        last = _last_warned.get(signature)
+        should_warn = last is None or now - last >= _WARN_INTERVAL_S
+        if should_warn:
+            suppressed = _suppressed.pop(signature, 0)
+            _last_warned[signature] = now
+        else:
+            _suppressed[signature] = _suppressed.get(signature, 0) + 1
+        _write_health_locked(force=was_ok)
+    if should_warn:
+        more = f" (+{suppressed} similar since last report)" if suppressed else ""
+        logger.warning(
+            "LLM call failed (provider=%s model=%s, %d consecutive): %s: %s%s — "
+            "LLM-backed features (enrichment, rollup, session digests) are not running",
+            provider, model, failures, kind, detail, more,
+        )
+
+
+def is_configured() -> bool:
+    """True when a provider is selected AND usable (has a key, or needs none).
+
+    False is the documented keyless mode: LLM features no-op quietly. True
+    means a failed call is a real fault that callers should not paper over.
+    """
+    provider = os.environ.get("CAIRN_LLM_PROVIDER", "anthropic")
+    return provider in _PROVIDERS and bool(_get_api_key(provider))
+
+
+def _pace() -> bool:
+    """Wait for this call's slot under CAIRN_LLM_MAX_RPM. False = queue too long."""
+    global _next_slot
+    try:
+        rpm = float(os.environ.get("CAIRN_LLM_MAX_RPM", "0") or 0)
+    except ValueError:
+        rpm = 0.0
+    if rpm <= 0:
+        return True
+    interval = 60.0 / rpm
+    with _pace_lock:
+        now = time.monotonic()
+        wait = max(0.0, _next_slot - now)
+        if wait > _MAX_QUEUE_S:
+            return False
+        _next_slot = max(now, _next_slot) + interval
+    if wait > 0:
+        time.sleep(wait)
+    return True
 
 
 def get_last_usage() -> dict:
@@ -66,9 +232,14 @@ _PROVIDERS: dict[str, dict] = {
                "fast": "gpt-4o-mini", "standard": "gpt-4o"},
     "gemini": {"sdk": "openai", "key_env": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-               # flash-lite is the measured best fit for Cairn's terse LLM jobs
-               # (2026-07 judge bench); flash for the longer standard-tier synthesis.
-               "fast": "gemini-2.5-flash-lite", "standard": "gemini-2.5-flash"},
+               # flash-lite is the measured fit for Cairn's terse LLM jobs: on the
+               # 2026-11 bench 3.5-flash-lite graded 60 gold pairs at 0.65 accuracy /
+               # 0.38 MAE (2.5-flash-lite: 0.68 / 0.37) and returned valid output on
+               # 15/15 enrichments, the session digest and the rollup. The 2.5 models
+               # are retired for new keys; 3.8-flash is Google's named successor to
+               # 2.5-flash. Free-tier keys allow 15 req/min on flash-lite (set
+               # CAIRN_LLM_MAX_RPM) and only 20 req/day on full flash.
+               "fast": "gemini-3.5-flash-lite", "standard": "gemini-3.8-flash"},
     "mistral": {"sdk": "openai", "key_env": "MISTRAL_API_KEY",
                 "base_url": "https://api.mistral.ai/v1",
                 "fast": "mistral-small-latest", "standard": "mistral-large-latest"},
@@ -291,6 +462,15 @@ def llm_complete(
             base_url=base_url or None, api_key=_get_api_key(provider),
         )
 
+    # Keyless install: the documented way to run without LLM features. Not a fault.
+    if not _get_api_key(provider):
+        return ""
+
+    if not _pace():
+        _record_failure(provider, model, "local rate limit",
+                        f"more than {_MAX_QUEUE_S:.0f}s of calls queued under CAIRN_LLM_MAX_RPM")
+        return ""
+
     # Hard timeout wrapper: ensures we never block longer than timeout,
     # even if the SDK's own timeout handling is slow or broken.
     # NOTE: Don't use `with ThreadPoolExecutor() as ex:` — __exit__ waits
@@ -298,15 +478,24 @@ def llm_complete(
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
         future = executor.submit(_do_complete)
-        return future.result(timeout=timeout + 0.5)
+        text = future.result(timeout=timeout + 0.5)
     except concurrent.futures.TimeoutError:
-        logger.debug("LLM completion hard timeout (%.1fs) for %s", timeout, provider)
+        _record_failure(provider, model, "timeout", f"no response within {timeout:.0f}s")
+        return ""
     except Exception as e:
-        logger.debug("LLM completion failed (%s): %s", provider, e)
+        _record_failure(provider, model, type(e).__name__, str(e))
+        return ""
     finally:
         executor.shutdown(wait=False)
 
-    return ""
+    if not (text or "").strip():
+        # Reasoning models can spend the whole max_tokens budget on hidden
+        # reasoning and return no text at all.
+        _record_failure(provider, model, "empty completion",
+                        f"no text returned (max_tokens={max_tokens})")
+        return ""
+    _record_success(provider, model)
+    return text
 
 
 def claude_complete(

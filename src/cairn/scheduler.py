@@ -87,6 +87,23 @@ def rollback_marker(marker_name: str, old_content: str) -> None:
         marker.write_text(old_content)
 
 
+class LLMUnavailable(RuntimeError):
+    """An LLM-backed job found a configured provider that is not answering.
+
+    The job's marker is rolled back so the work is retried on the next tick,
+    and the failure is logged as one line instead of a traceback. (Keyless
+    installs never raise this: with no provider there is nothing to retry.)
+    """
+
+
+def _llm_configured() -> bool:
+    try:
+        from cairn.llm import is_configured
+        return is_configured()
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Job bodies. Module-level functions referenced BY NAME from the JOBS table
 # so tests (and operators) can monkeypatch them individually.
@@ -107,6 +124,9 @@ def _job_rollup() -> None:
     logger.info("rollup: %d window(s), %d row(s), %d skipped (no LLM)",
                 result.get("windows_rolled", 0), result.get("rows_rolled", 0),
                 result.get("skipped_llm", 0))
+    if result.get("skipped_llm", 0) and not result.get("windows_rolled", 0) and _llm_configured():
+        raise LLMUnavailable(
+            f"rollup: all {result['skipped_llm']} due window(s) got no synthesis from the LLM")
 
 
 def _job_enrich() -> None:
@@ -128,6 +148,10 @@ def _job_enrich() -> None:
         result.get("skipped_empty", 0), result.get("skipped_young", 0),
         result.get("candidates", 0),
     )
+    if result.get("status") == "no_llm" and _llm_configured():
+        raise LLMUnavailable(
+            f"enrich: {result.get('skipped_empty', 0)} LLM call(s) returned nothing, "
+            f"{result.get('candidates', 0)} memories still waiting")
 
 
 def _job_link() -> None:
@@ -185,6 +209,76 @@ def _job_behavioral() -> None:
     analyze_and_store()
 
 
+def _job_eval() -> None:
+    """Weekly retrieval eval on the newest frozen probe set.
+
+    Appends to logs/eval-history.csv, which is what the doctor's MRR-trend
+    check reads — without a scheduled run that trend was last updated by hand.
+    Runs against a snapshot (eval queries bump access counts) that is removed
+    afterwards. No probe set yet = nothing to do: build one with
+    ``cairn eval-retrieval --build-probes``.
+    """
+    import shutil
+    import tempfile
+
+    probes = sorted((_cairn_home() / "eval").glob("probes-v2-*.json"),
+                    key=lambda path: path.stat().st_mtime)
+    live = _cairn_home() / "cairn.db"
+    if not probes or not live.exists():
+        logger.info("eval: no frozen probe set under %s — skipped", _cairn_home() / "eval")
+        return
+    from cairn.evaluation.retrieval_eval import run_evaluation_v2, snapshot_db, write_history_row
+
+    workdir = tempfile.mkdtemp(prefix="cairn-eval-")
+    try:
+        snapshot = snapshot_db(str(live), dest_dir=workdir)
+        report = run_evaluation_v2(str(probes[-1]), db_path=snapshot, top_k=5)
+        write_history_row(report)
+        logger.info("eval: %s — MRR %.3f, nDCG %.3f, hit rate %.3f over %d probes",
+                    probes[-1].name, report.mrr, report.ndcg_at_k, report.hit_rate,
+                    report.probe_count)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _job_doctor() -> None:
+    """Weekly self-check. Whatever is not ok is logged at WARNING and the full
+    result is kept in doctor-latest.json — the checks exist to catch failures
+    that are silent by construction, so they must not wait for someone to run
+    ``cairn doctor`` by hand."""
+    import json
+    import sqlite3
+
+    from cairn.health_checks import CollectingReport, run_store_health
+
+    report = CollectingReport()
+    live = _cairn_home() / "cairn.db"
+    conn = None
+    try:
+        if live.exists():
+            conn = sqlite3.connect(f"file:{live}?mode=ro", uri=True, timeout=5)
+        run_store_health(conn, report)
+    finally:
+        if conn is not None:
+            conn.close()
+    try:  # the CLI's trend / freshness checks read files only
+        from cairn import cli as _cli
+        _cli._doctor_check_retrieval_trend(report)
+        _cli._doctor_check_maintenance(report)
+    except Exception as e:
+        logger.debug("doctor: CLI checks unavailable: %s", e)
+
+    for check in report.checks:
+        if check["status"] != "ok":
+            logger.warning("doctor: %s", check["message"])
+    (_cairn_home() / "doctor-latest.json").write_text(json.dumps({
+        "at": datetime.now(timezone.utc).isoformat(),
+        "errors": report.errors, "warnings": report.warnings, "checks": report.checks,
+    }, indent=1))
+    logger.info("doctor: %d check(s), %d warning(s), %d error(s)",
+                len(report.checks), report.warnings, report.errors)
+
+
 @dataclass(frozen=True)
 class MaintenanceJob:
     name: str
@@ -203,6 +297,8 @@ JOBS: List[MaintenanceJob] = [
     MaintenanceJob("compact", "last-compact", 3, "_job_compact"),
     MaintenanceJob("backup", "last-backup", 7, "_job_backup"),
     MaintenanceJob("behavioral", "last-behavioral-analysis", 3, "_job_behavioral"),
+    MaintenanceJob("eval", "last-eval", 7, "_job_eval", requires_idle=True),
+    MaintenanceJob("doctor", "last-doctor", 7, "_job_doctor"),
 ]
 
 
@@ -227,6 +323,9 @@ def run_due_jobs(is_idle: Callable[[], bool] = lambda: True,
         try:
             globals()[job.fn_name]()
             ran.append(job.name)
+        except LLMUnavailable as e:
+            logger.warning("maintenance job %s deferred — LLM unavailable: %s", job.name, e)
+            rollback_marker(job.marker, old)
         except Exception:
             logger.exception("maintenance job %s failed", job.name)
             rollback_marker(job.marker, old)
