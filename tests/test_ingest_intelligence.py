@@ -10,178 +10,33 @@ from _vec import requires_vec
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 
-class TestContradictionDetection:
-    """Phase 4.1: Detect and supersede contradicting memories."""
+class TestBridgeSupersessionPassRemoved:
+    """The bridge used to run its own supersession pass (cosine >= 0.80, no
+    project check) on top of the store's. Supersession now has one home —
+    see tests/test_supersession_policy.py — and the bridge entry point is an
+    inert shim kept for import compatibility."""
 
-    def test_contradiction_supersedes_old(self, store):
-        """Store two conflicting decisions — old one should be superseded."""
+    def test_shim_never_supersedes(self, store):
         from cairn.bridge import _detect_and_supersede
 
-        # Store first decision
         nid1 = store.store(
             content="We decided to use PostgreSQL as the primary database for production.",
             metadata={"event_type": "decision"},
         )
-        # Store contradicting decision
         nid2 = store.store(
             content="We decided to use MySQL as the primary database for production.",
             metadata={"event_type": "decision"},
         )
+        before = store.get_node(nid1).metadata.get("superseded")
 
-        count = _detect_and_supersede(store, nid2,
+        count = _detect_and_supersede(
+            store, nid2,
             "We decided to use MySQL as the primary database for production.",
-            "decision")
-
-        # Check if old was superseded
-        old = store.get_node(nid1)
-        if count > 0:
-            assert old.metadata.get("superseded") is True
-            assert old.metadata.get("superseded_by") == nid2
-        # If embeddings are hash-based (no real model), similarity may not
-        # reach threshold — count may be 0, which is acceptable in CI.
-
-    def test_contradiction_same_content_not_superseded(self, store):
-        """Exact duplicate content should not trigger superseding."""
-        from cairn.bridge import _detect_and_supersede
-
-        content = "We use PostgreSQL for the main database in all environments."
-        nid1 = store.store(content=content, metadata={"event_type": "decision"})
-        nid2 = store.store(content=content, metadata={"event_type": "decision"})
-
-        count = _detect_and_supersede(store, nid2, content, "decision")
-
-        # Same content → skip (first 100 chars match), should not supersede
-        old = store.get_node(nid1)
-        assert old.metadata.get("superseded") is not True
-
-    def test_contradiction_different_type_not_superseded(self, store):
-        """Similar content but different event_type should not be superseded."""
-        from cairn.bridge import _detect_and_supersede
-
-        nid1 = store.store(
-            content="PostgreSQL is the best database choice for our workload.",
-            metadata={"event_type": "lesson_learned"},
-        )
-        nid2 = store.store(
-            content="PostgreSQL is now deprecated in favor of SQLite for our workload.",
-            metadata={"event_type": "decision"},
-        )
-
-        count = _detect_and_supersede(store, nid2,
-            "PostgreSQL is now deprecated in favor of SQLite for our workload.",
-            "decision")
-
-        # lesson_learned != decision → should not supersede
-        old = store.get_node(nid1)
-        assert old.metadata.get("superseded") is not True
-
-    def test_contradiction_threshold(self, store):
-        """Content with low similarity (< 0.80) should not trigger superseding."""
-        from cairn.bridge import _detect_and_supersede
-
-        nid1 = store.store(
-            content="The deployment pipeline runs on Jenkins with Docker containers.",
-            metadata={"event_type": "decision"},
-        )
-        nid2 = store.store(
-            content="Our team prefers dark mode in all IDEs and editors.",
-            metadata={"event_type": "decision"},
-        )
-
-        count = _detect_and_supersede(store, nid2,
-            "Our team prefers dark mode in all IDEs and editors.",
-            "decision")
-
-        # Completely different topics → should not supersede
-        assert count == 0
-        old = store.get_node(nid1)
-        assert old.metadata.get("superseded") is not True
-
-    @requires_vec
-
-    def test_cross_type_user_preference_supersedes_decision(self, store):
-        """A user_preference should supersede a conflicting decision."""
-        from cairn.bridge import _detect_and_supersede
-
-        nid1 = store.store(
-            content="We decided to use PostgreSQL as the primary database for this project.",
-            metadata={"event_type": "decision"},
-        )
-        nid2 = store.store(
-            content="User prefers SQLite over PostgreSQL as the primary database for this project.",
-            metadata={"event_type": "user_preference"},
-        )
-
-        count = _detect_and_supersede(
-            store, nid2,
-            "User prefers SQLite over PostgreSQL as the primary database for this project.",
-            "user_preference",
-        )
-
-        # user_preference should supersede the decision
-        assert count >= 1
-        old = store.get_node(nid1)
-        assert old.metadata.get("superseded") is True
-
-    def test_cross_type_decision_does_not_supersede_preference(self, store):
-        """A decision should NOT supersede a user_preference (one-directional)."""
-        from cairn.bridge import _detect_and_supersede
-
-        nid1 = store.store(
-            content="User prefers to always use SQLite as the primary database.",
-            metadata={"event_type": "user_preference"},
-        )
-        nid2 = store.store(
-            content="Decided to use PostgreSQL instead of SQLite as the primary database.",
-            metadata={"event_type": "decision"},
-        )
-
-        count = _detect_and_supersede(
-            store, nid2,
-            "Decided to use PostgreSQL instead of SQLite as the primary database.",
             "decision",
         )
 
-        # decision should NOT supersede user_preference
-        old = store.get_node(nid1)
-        assert old.metadata.get("superseded") is not True
-
-    def test_cross_type_low_similarity_no_supersede(self, store):
-        """Low-similarity user_preference should not supersede unrelated decision."""
-        from cairn.bridge import _detect_and_supersede
-
-        nid1 = store.store(
-            content="Deploy the production database migration on Friday night.",
-            metadata={"event_type": "decision"},
-        )
-        nid2 = store.store(
-            content="I prefer dark mode in all text editors and IDEs.",
-            metadata={"event_type": "user_preference"},
-        )
-
-        count = _detect_and_supersede(
-            store, nid2,
-            "I prefer dark mode in all text editors and IDEs.",
-            "user_preference",
-        )
-
-        # Completely unrelated topics, should not supersede
         assert count == 0
-        old = store.get_node(nid1)
-        assert old.metadata.get("superseded") is not True
-
-    def test_non_supersedable_type_ignored(self, store):
-        """Event types outside the supersede set should return 0."""
-        from cairn.bridge import _detect_and_supersede
-
-        nid1 = store.store(
-            content="Error: connection refused on port 5432.",
-            metadata={"event_type": "error_pattern"},
-        )
-        count = _detect_and_supersede(store, nid1,
-            "Error: connection refused on port 5432.",
-            "error_pattern")
-        assert count == 0
+        assert store.get_node(nid1).metadata.get("superseded") == before
 
 
 class TestAtomicFactSplitting:

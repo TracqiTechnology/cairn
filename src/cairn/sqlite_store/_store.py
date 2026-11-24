@@ -3,6 +3,7 @@
 import hashlib
 import logging
 import os
+import re
 import time as _time
 import uuid
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from cairn import json_compat as json
 from cairn.exceptions import StorageError
+from cairn.project_scope import resolve_project, same_project
 from ._types import MemoryResult, _serialize_f32, _canonicalize
 
 logger = logging.getLogger("cairn.sqlite_store")
@@ -19,6 +21,85 @@ logger = logging.getLogger("cairn.sqlite_store")
 _KNOWLEDGE_DEDUP_TYPES = frozenset({
     "decision", "lesson_learned", "user_preference", "advisor_insight",
 })
+
+# ---------------------------------------------------------------------------
+# Automatic supersession policy — ONE rule for every path that hides an older
+# memory behind a newer one (embedding dedup, post-store temporal supersession).
+#
+# Supersession removes a memory from retrieval, so a wrong call silently
+# deletes knowledge. Similarity alone cannot tell "v2 of the same decision"
+# from "another decision in the same repo": on gte-modernbert the MEDIAN
+# decision sits at cosine 0.80 to its nearest same-type neighbour, and two
+# random memories of one project reach 0.81 at p90. The 2026-11 store audit
+# found the old bars (0.75 / 0.80 / 0.88, no project check) had hidden 557
+# valid memories; 18 of 20 hand-judged pairs were not contradictions. Among
+# same-project pairs at >= 0.90, 10 of 13 were genuine updates (plan ->
+# implemented, restated decision, reversal).
+#
+# So an older memory yields only when ALL hold: it is still active, it is the
+# same kind of knowledge (or a preference overriding a decision), it belongs
+# to the same entity and the same project, and the embeddings clear the bar
+# below. An explicit citation ("CORRECTION to mem-…") supersedes on its own.
+# The bar is embedder-specific; re-measure before changing the default model.
+# ---------------------------------------------------------------------------
+SUPERSEDE_MIN_SIMILARITY = float(os.environ.get("CAIRN_SUPERSEDE_MIN_SIMILARITY", "0.90"))
+
+_SUPERSEDABLE_TYPES = frozenset({
+    "decision", "user_preference", "user_fact", "lesson_learned",
+    "error_pattern", "advisor_insight",
+})
+# new type -> older types it may override in addition to its own
+_CROSS_TYPE_SUPERSEDE = {"user_preference": frozenset({"decision"})}
+
+# "CORRECTION to mem-…", "supersedes my earlier note (mem-…)", "replaces mem-…".
+# Deliberately narrow: "superseded BY mem-…" points the other way, and bare
+# "correctly … see mem-…" is not a correction.
+_EXPLICIT_SUPERSEDE_RE = re.compile(
+    r"\b(?:supersedes?|superseding|replaces|replacing|obsoletes|retracts|"
+    r"(?:correction|retraction)\s+(?:to|of|for))\b"
+    r"[^\n.;]{0,80}?\b(mem-[0-9a-f]{12})\b",
+    re.IGNORECASE,
+)
+_NEGATION_TAIL_RE = re.compile(r"(?:\bnot|\bnever|n't)\s*$", re.IGNORECASE)
+
+
+def cited_supersession_targets(content: str) -> List[str]:
+    """Memory ids the text explicitly says it supersedes, corrects or replaces."""
+    targets: List[str] = []
+    for match in _EXPLICIT_SUPERSEDE_RE.finditer(content or ""):
+        if _NEGATION_TAIL_RE.search(content[max(0, match.start() - 12):match.start()]):
+            continue
+        if match.group(1) not in targets:
+            targets.append(match.group(1))
+    return targets
+
+
+def _is_active_status(status: Optional[str]) -> bool:
+    return (status or "active") == "active"
+
+
+def may_supersede(new: Dict[str, Any], old: Dict[str, Any], similarity: float) -> bool:
+    """The automatic supersession rule. *new* / *old* carry ``event_type``,
+    ``project``, ``entity_id``, ``status`` and ``created_at`` (datetime)."""
+    from cairn.project_scope import same_project
+
+    if similarity < SUPERSEDE_MIN_SIMILARITY:
+        return False
+    if not _is_active_status(old.get("status")):
+        return False
+    new_type, old_type = new.get("event_type") or "", old.get("event_type") or ""
+    if new_type not in _SUPERSEDABLE_TYPES:
+        return False
+    if old_type != new_type and old_type not in _CROSS_TYPE_SUPERSEDE.get(new_type, ()):
+        return False
+    new_entity, old_entity = new.get("entity_id") or "", old.get("entity_id") or ""
+    if new_entity != old_entity:
+        return False
+    if not same_project(new.get("project"), old.get("project")):
+        return False
+    new_at, old_at = new.get("created_at"), old.get("created_at")
+    return bool(new_at and old_at and old_at < new_at)
+
 
 # Lifecycle status enum. Anything else (agents pass free text like "complete",
 # "verified") normalizes to "active" so rows never silently drop out of
@@ -61,6 +142,15 @@ class StoreMixin:
             meta["sensitivity"] = sensitivity
         if session_id:
             meta["session_id"] = session_id
+        # Project identity is a slug, never a raw path (cairn.project_scope): a
+        # path-valued project cannot match slug-scoped retrieval, and worktree
+        # paths must roll up to their repository.
+        if meta.get("project"):
+            _slug = resolve_project(str(meta["project"]))
+            if _slug:
+                meta["project"] = _slug
+            else:
+                meta.pop("project", None)
 
         # Auto-generate embedding if not provided (outside lock — CPU-bound)
         if embedding is None:
@@ -182,31 +272,36 @@ class StoreMixin:
                 return existing[0]
 
             # Embedding-based dedup (vec_query already done outside lock).
-            # Direction matters (fork): for KNOWLEDGE types the newer memory is
-            # usually a refinement of the older one — keeping the old copy and
-            # silently discarding the new (upstream behavior) evolves the store
-            # backwards. Knowledge types keep the NEW memory and supersede the
-            # old duplicate after insert; episodic types keep the old (a repeat
-            # of the same completed task adds nothing).
-            _supersede_after_insert = None
+            # A neighbour is only a duplicate of THIS memory when it is the
+            # same kind of row in the same scope: a task_completion must never
+            # be folded into another project's decision. Episodic repeats keep
+            # the existing row (a repeat of the same completed task adds
+            # nothing). Knowledge types always keep the NEW memory — whether
+            # the older one yields is decided after insert by the single
+            # supersession policy (may_supersede), not here.
             if _vec_dedup_candidate:
                 try:
                     top_rowid, _similarity = _vec_dedup_candidate
                     row = self._exec(
-                        "SELECT node_id FROM memories WHERE id = ?", (top_rowid,)
+                        "SELECT node_id, event_type, project, entity_id, status "
+                        "FROM memories WHERE id = ?", (top_rowid,)
                     ).fetchone()
-                    if row:
-                        _new_etype = meta.get("event_type") or meta.get("type")
-                        if _new_etype in _KNOWLEDGE_DEDUP_TYPES:
-                            _supersede_after_insert = (row[0], _similarity)
-                        else:
-                            self._exec(
-                                "UPDATE memories SET access_count = access_count + 1 WHERE id = ?", (top_rowid,)
-                            )
-                            self._commit()
-                            self.stats["embedding_dedup_skips"] += 1
-                            self._record_timing("write", (_time.monotonic() - _t0_agency) * 1000)
-                            return row[0]
+                    _new_etype = meta.get("event_type") or meta.get("type")
+                    if (
+                        row
+                        and _new_etype not in _KNOWLEDGE_DEDUP_TYPES
+                        and row[1] == _new_etype
+                        and _is_active_status(row[4])
+                        and (row[3] or "") == (entity_id or meta.get("entity_id") or "")
+                        and same_project(row[2], meta.get("project") or os.getcwd())
+                    ):
+                        self._exec(
+                            "UPDATE memories SET access_count = access_count + 1 WHERE id = ?", (top_rowid,)
+                        )
+                        self._commit()
+                        self.stats["embedding_dedup_skips"] += 1
+                        self._record_timing("write", (_time.monotonic() - _t0_agency) * 1000)
+                        return row[0]
                 except Exception as e:
                     logger.debug("Embedding dedup check failed: %s", e)
 
@@ -214,7 +309,9 @@ class StoreMixin:
             node_id = f"mem-{uuid.uuid4().hex[:12]}"
 
             event_type = meta.get("event_type") or meta.get("type")
-            project = meta.get("project") or os.getcwd()
+            # Unscoped callers fall back to the process cwd's repository; a
+            # daemon's cwd ("/") is not a project and stores NULL.
+            project = meta.get("project") or resolve_project(os.getcwd()) or None
             now = datetime.now(timezone.utc).isoformat()
 
             # Determine priority from metadata or event type default
@@ -314,20 +411,16 @@ class StoreMixin:
             self.stats["stores"] += 1
             self._writes_since_consolidation += 1
 
-        # Knowledge dedup supersession: the near-duplicate OLD memory yields to
-        # the refinement we just stored (mark_superseded also writes the
-        # graph-traversable `supersedes` edge).
-        if _supersede_after_insert:
+        # Explicit supersession: a memory that names what it corrects or
+        # replaces ("CORRECTION to mem-…") supersedes exactly that memory.
+        if not skip_inference:
             try:
-                self.mark_superseded(_supersede_after_insert[0], superseded_by=node_id)
-                self.stats["embedding_dedup_superseded"] = (
-                    self.stats.get("embedding_dedup_superseded", 0) + 1
-                )
+                self._supersede_cited(node_id, content)
             except Exception as e:
-                logger.debug("Knowledge dedup supersession failed: %s", e)
+                logger.debug("Explicit supersession failed (non-blocking): %s", e)
 
-        # Post-store: contradiction detection (outside lock — CPU-bound)
-        # Finds existing memories that contradict the new one and annotates both.
+        # Post-store: supersession policy + contradiction detection (outside
+        # lock — CPU-bound). Annotates both sides of a contradiction.
         if not skip_inference and embedding and self._vec_available:
             try:
                 self._last_contradiction_results = self._check_contradictions(
@@ -588,6 +681,53 @@ class StoreMixin:
 
         return ids
 
+    def _supersession_info(self, node_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        """The fields may_supersede() judges, keyed by node id."""
+        if not node_ids:
+            return {}
+        placeholders = ",".join("?" * len(node_ids))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT node_id, event_type, created_at, project, entity_id, status "
+                f"FROM memories WHERE node_id IN ({placeholders})",
+                list(node_ids),
+            ).fetchall()
+        return {
+            r[0]: {
+                "event_type": r[1], "created_at": self._parse_dt(r[2]),
+                "project": r[3], "entity_id": r[4], "status": r[5],
+            }
+            for r in rows
+        }
+
+    def _supersede_cited(self, new_node_id: str, content: str) -> int:
+        """Supersede the memories *content* explicitly corrects or replaces.
+
+        Only active memories of the same entity yield; a citation cannot reach
+        across entities or re-supersede a row that is already hidden.
+        """
+        targets = [t for t in cited_supersession_targets(content) if t != new_node_id]
+        if not targets:
+            return 0
+        info = self._supersession_info([new_node_id, *targets])
+        new_info = info.get(new_node_id)
+        if not new_info:
+            return 0
+        count = 0
+        for target in targets:
+            old = info.get(target)
+            if not old or not _is_active_status(old["status"]):
+                continue
+            if (old["entity_id"] or "") != (new_info["entity_id"] or ""):
+                continue
+            if self.mark_superseded(target, superseded_by=new_node_id):
+                count += 1
+                logger.info("Supersession: %s superseded by %s (explicit citation)",
+                            target, new_node_id)
+        if count:
+            self.stats["explicit_supersessions"] = self.stats.get("explicit_supersessions", 0) + count
+        return count
+
     def mark_superseded(self, node_id: str, superseded_by: str) -> bool:
         """Mark a memory as superseded by a newer memory.
 
@@ -635,19 +775,15 @@ class StoreMixin:
 
     _CONTRADICTION_CANDIDATE_LIMIT = 10
     _CONTRADICTION_CONFIDENCE_THRESHOLD = 0.4
-    _TEMPORAL_SUPERSESSION_THRESHOLD = 0.75
-    _TEMPORAL_SUPERSESSION_TYPES = frozenset({
-        "decision", "user_preference", "lesson_learned", "error_pattern",
-    })
-
+    _CONTRADICTION_MAX_CHARS = 400
     def _check_contradictions(
         self, new_node_id: str, new_content: str, embedding: List[float]
     ) -> list:
         """Check if the newly stored memory contradicts existing ones.
 
-        First applies temporal supersession: if a candidate has the same
-        event_type, high embedding similarity, and is older, it is marked
-        superseded (no signal words required).
+        First applies the supersession policy (:func:`may_supersede`): an
+        older active memory of the same kind, entity and project whose
+        embedding clears ``SUPERSEDE_MIN_SIMILARITY`` is marked superseded.
 
         Then runs contradiction detection heuristics on remaining candidates
         and annotates metadata on both sides.
@@ -690,45 +826,22 @@ class StoreMixin:
         if not candidate_contents:
             return []
 
-        # --- Temporal supersession (runs before contradiction detection) ---
-        # If a candidate has the same event_type AND high similarity AND is
-        # older, the older memory is superseded by the new one.
-        new_row = self._conn.execute(
-            "SELECT event_type, created_at FROM memories WHERE node_id = ?",
-            (new_node_id,),
-        ).fetchone()
-        new_event_type = new_row[0] if new_row else None
-        new_created_at = self._parse_dt(new_row[1]) if new_row else None
-
+        # --- Supersession (runs before contradiction detection) ---
+        # One rule for every automatic path: see may_supersede().
         superseded_indices: set = set()
-        if (
-            new_event_type
-            and new_event_type in self._TEMPORAL_SUPERSESSION_TYPES
-            and new_created_at
-        ):
-            # Batch fetch event_type and created_at for all candidates
-            cand_placeholders = ",".join("?" * len(candidate_ids))
-            cand_rows = self._conn.execute(
-                f"SELECT node_id, event_type, created_at FROM memories WHERE node_id IN ({cand_placeholders})",
-                candidate_ids,
-            ).fetchall()
-            cand_meta = {r[0]: (r[1], r[2]) for r in cand_rows}
+        new_info = self._supersession_info([new_node_id]).get(new_node_id)
+        if new_info and new_info["event_type"] in _SUPERSEDABLE_TYPES:
+            cand_info = self._supersession_info(candidate_ids)
             for i, cand_id in enumerate(candidate_ids):
-                if candidate_similarities[i] < self._TEMPORAL_SUPERSESSION_THRESHOLD:
+                info = cand_info.get(cand_id)
+                if not info or not may_supersede(new_info, info, candidate_similarities[i]):
                     continue
-                cand_info = cand_meta.get(cand_id)
-                if not cand_info or cand_info[0] != new_event_type:
-                    continue
-                cand_created = self._parse_dt(cand_info[1])
-                if cand_created and cand_created < new_created_at:
-                    self.mark_superseded(cand_id, new_node_id)
-                    superseded_indices.add(i)
-                    logger.info(
-                        "Temporal supersession: %s superseded by %s "
-                        "(type=%s, similarity=%.3f)",
-                        cand_id, new_node_id, new_event_type,
-                        candidate_similarities[i],
-                    )
+                self.mark_superseded(cand_id, new_node_id)
+                superseded_indices.add(i)
+                logger.info(
+                    "Supersession: %s superseded by %s (type=%s, similarity=%.3f)",
+                    cand_id, new_node_id, new_info["event_type"], candidate_similarities[i],
+                )
 
             if superseded_indices:
                 self.stats.setdefault("temporal_supersessions", 0)
@@ -742,6 +855,21 @@ class StoreMixin:
             candidate_contents = [
                 v for i, v in enumerate(candidate_contents) if i not in superseded_indices
             ]
+
+        # The contradiction heuristics (negations, antonym pairs, "now"/"was")
+        # were written for one-line statements. In a paragraph of engineering
+        # notes those words are everywhere: on a real store 675 of 679 recorded
+        # contradictions involved a long memory and none of 8 sampled were
+        # real — yet each drops a memory from surfaced packets and adds a
+        # warning to the agent's context. Only short statements are judged.
+        if len(new_content) > self._CONTRADICTION_MAX_CHARS:
+            return []
+        _short = [
+            i for i, text in enumerate(candidate_contents)
+            if len(text or "") <= self._CONTRADICTION_MAX_CHARS
+        ]
+        candidate_ids = [candidate_ids[i] for i in _short]
+        candidate_contents = [candidate_contents[i] for i in _short]
 
         if not candidate_contents:
             return []

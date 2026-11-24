@@ -14,9 +14,9 @@ class TestAgentTypeSchema:
     """Test schema v4 migration and agent_type column."""
 
     def test_schema_version_is_4(self, store):
-        assert SCHEMA_VERSION == 16
+        assert SCHEMA_VERSION == 18
         row = store._conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-        assert row[0] == 16
+        assert row[0] == 18
 
     def test_agent_type_column_exists(self, store):
         """The memories table should have an agent_type column."""
@@ -68,7 +68,7 @@ class TestAgentTypeSchema:
         assert "agent_type" in col_names
 
         row = s._conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-        assert row[0] == 16  # v3 -> ... -> v15 -> v16
+        assert row[0] == 18  # v3 -> ... -> v17 -> v18
         s.close()
 
 

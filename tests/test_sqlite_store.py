@@ -119,8 +119,6 @@ class TestQuery:
         assert results == []
 
     def test_get_by_type(self, store):
-        # Dissimilar contents: near-identical decisions supersede each other
-        # at store time, and browse paths exclude superseded rows.
         store.store(content="Decision: adopt SQLite WAL mode for the store",
                     metadata={"event_type": "decision"})
         store.store(content="A lesson", metadata={"event_type": "lesson_learned"})
@@ -134,10 +132,12 @@ class TestQuery:
     @requires_vec
 
     def test_get_by_type_excludes_superseded(self, store):
-        # Storing two near-identical decisions supersedes the first; browse
-        # must only return the active one.
-        store.store(content="A decision", metadata={"event_type": "decision"})
-        store.store(content="Another decision", metadata={"event_type": "decision"})
+        # Browse must only return the active row once one is superseded.
+        # (Two short decisions are NOT each other's replacement on their own:
+        # see test_supersession_policy.py.)
+        old = store.store(content="A decision", metadata={"event_type": "decision"})
+        new = store.store(content="Another decision", metadata={"event_type": "decision"})
+        store.mark_superseded(old, superseded_by=new)
         decisions = store.get_by_type("decision", limit=10)
         assert [r.content for r in decisions] == ["Another decision"]
 

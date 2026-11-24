@@ -358,9 +358,10 @@ class TestTemporalSupersession:
     """Integration tests for temporal supersession in _check_contradictions."""
 
     def test_same_type_supersedes(self, vec_store):
-        """Older memory with same event_type + high similarity gets superseded."""
+        """Older memory with same event_type + refinement-level similarity
+        (cosine ~0.97, above SUPERSEDE_MIN_SIMILARITY) gets superseded."""
         base_emb = _make_embedding(seed=1.0)
-        similar_emb = _perturb_embedding(base_emb, amount=0.4)
+        similar_emb = _perturb_embedding(base_emb, amount=0.2)
 
         old_id = vec_store.store(
             content="LongMemEval score is 82%",
@@ -437,7 +438,7 @@ class TestTemporalSupersession:
     def test_superseded_excluded_from_query(self, vec_store):
         """After supersession, old memory should not appear in query results."""
         base_emb = _make_embedding(seed=4.0)
-        similar_emb = _perturb_embedding(base_emb, amount=0.4)
+        similar_emb = _perturb_embedding(base_emb, amount=0.2)
 
         vec_store.store(
             content="X strategy is 35 tweets per week",

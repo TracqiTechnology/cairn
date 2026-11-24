@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 import cairn.bridge as _bridge
 from cairn.types import AutoCaptureEventType, TTLCategory
 from cairn.bridge.ingest import (
-    _compress_to_observation, _detect_and_supersede, _extract_facts, _extract_tags,
+    _compress_to_observation, _extract_facts, _extract_tags,
     _normalize_for_dedup, _schedule_auto_relate, _schedule_entity_extraction,
     _split_atomic_facts,
     DEDUP_THRESHOLDS, EVOLUTION_THRESHOLD, EVOLUTION_TYPES,
@@ -350,11 +350,17 @@ def auto_capture(
             # Direct API calls (agent-initiated store) = higher trust
             meta["capture_confidence"] = "high"
 
-    # Auto-tag extraction
-    auto_tags = _extract_tags(content, project)
-    if auto_tags:
-        existing_tags = meta.get("tags", [])
-        meta["tags"] = sorted(set(existing_tags + auto_tags))[:15]
+    # Tags. ``tags`` is the caller's vocabulary and is stored exactly as given;
+    # machine-extracted terms (languages, tools, paths, fact tokens) go to
+    # ``auto_tags``. Merging them — sorted, then truncated — turned 1-4
+    # deliberate tags into ~15 and could cut a caller tag late in the alphabet
+    # ("ui", "testing"), after which filter_tags silently missed the memory.
+    # Retrieval reads both lists (see cairn.types.all_tags).
+    caller_tags = list(dict.fromkeys(str(t) for t in (meta.get("tags") or []) if str(t).strip()))
+    if caller_tags or "tags" in meta:
+        meta["tags"] = caller_tags
+    from cairn.project_scope import resolve_project
+    extracted: List[str] = list(_extract_tags(content, resolve_project(project) or None))
 
     # Fact extraction for high-value types — merge fact terms into tags
     # (boosted in Phase 2.5 word/tag overlap for retrieval).
@@ -363,13 +369,15 @@ def auto_capture(
         try:
             facts = _extract_facts(content)
             if facts:
-                # Merge fact terms into tags (boosted in Phase 2.5 word/tag overlap)
-                existing_tags = meta.get("tags", [])
-                # Take the shortest/most specific facts as tags (avoid long phrases)
-                fact_tags = [f for f in facts if len(f) <= 25 and " " not in f]
-                meta["tags"] = sorted(set(existing_tags + fact_tags))[:20]
+                # Fact terms are boosted in Phase 2.5 word/tag overlap. Take the
+                # shortest/most specific ones (avoid long phrases).
+                extracted.extend(sorted(f for f in facts if len(f) <= 25 and " " not in f))
         except Exception as e:
             logger.debug(f"Fact extraction failed: {e}")
+    _own = {t.lower() for t in caller_tags}
+    auto_tags = [t for t in dict.fromkeys(extracted) if t.lower() not in _own][:20]
+    if auto_tags:
+        meta["auto_tags"] = auto_tags
 
     ttl = ttl_override if ttl_override is not None else TTLCategory.for_event_type(event_type)
 
@@ -559,18 +567,6 @@ def auto_capture(
     # Phase 4: Auto-relate — link to similar existing memories (background)
     # ------------------------------------------------------------------
     _schedule_auto_relate(store, node_id)
-
-    # ------------------------------------------------------------------
-    # Phase 4.1: Contradiction detection — supersede old conflicting memories
-    # ------------------------------------------------------------------
-    try:
-        supersede_count = _detect_and_supersede(
-            store, node_id, content, event_type, entity_id,
-        )
-        if supersede_count:
-            output += f" | {supersede_count} superseded"
-    except Exception as e:
-        logger.debug(f"Contradiction detection failed for {node_id[:12]}: {e}")
 
     # ------------------------------------------------------------------
     # Phase 4.2: Atomic fact splitting — create sub-nodes for recall
