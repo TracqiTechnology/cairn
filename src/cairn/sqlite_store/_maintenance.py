@@ -1340,8 +1340,7 @@ class MaintenanceMixin:
             if clear_existing:
                 # Older SQLite (Ubuntu CI 3.40) is strict about open prepared
                 # statements at COMMIT time. Force-finalize any Cursor objects
-                # that may still be unreaped from init (_refresh_hot_cache,
-                # schema migrations) or deferred startup. CPython's refcount
+                # that may still be unreaped from init (schema migrations) or deferred startup. CPython's refcount
                 # GC usually handles this synchronously, but a brief delay
                 # between cursor scope-out and reclamation is enough to lose
                 # the race. gc.collect() makes it deterministic; on newer

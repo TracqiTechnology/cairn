@@ -12,11 +12,7 @@ from ._types import (
     MemoryResult,
     _serialize_f32,
     _deserialize_f32,
-    _trigram_fingerprint,
-    _trigram_jaccard,
-    _FAST_PATH_MIN_OVERLAP,
     _FTS_REBUILD_INTERVAL,
-    _HOT_CACHE_SIZE,
     _PREFETCH_CACHE_MAX,
 )
 
@@ -1013,109 +1009,6 @@ class SearchMixin:
     # ------------------------------------------------------------------
     # Engram-inspired improvements
     # ------------------------------------------------------------------
-
-    def _fast_path_lookup(self, query_text: str, limit: int = 10) -> List[MemoryResult]:
-        """Hash-based fast-path lookup (#1): O(1) trigram fingerprint match."""
-        query_fp = _trigram_fingerprint(query_text)
-        if not query_fp or len(query_fp) < 5:
-            return []
-        if not self._is_keyword_sufficient(query_text):
-            return []
-
-        matches: List[Tuple[float, MemoryResult]] = []
-        for nid, mem in self._hot_memories.items():
-            mem_fp = _trigram_fingerprint(mem.content or "")
-            sim = _trigram_jaccard(query_fp, mem_fp)
-            if sim >= _FAST_PATH_MIN_OVERLAP:
-                matches.append((sim, mem))
-
-        if len(matches) < limit:
-            try:
-                query_lower = query_text.lower()
-                words = [w for w in query_lower.split() if len(w) > 2]
-                if words:
-                    conditions = " AND ".join(["LOWER(content) LIKE ?" for _ in words[:3]])
-                    params = [f"%{w}%" for w in words[:3]]
-                    params.append(limit * 3)
-                    rows = self._conn.execute(
-                        f"""SELECT node_id, content, metadata, created_at,
-                                   access_count, last_accessed, ttl_seconds
-                            FROM memories WHERE ({conditions})
-                            ORDER BY access_count DESC LIMIT ?""",
-                        params,
-                    ).fetchall()
-                    seen_ids = {m[1].id for m in matches}
-                    for row in rows:
-                        result = self._row_to_result(row)
-                        if result.id in seen_ids:
-                            continue
-                        if result.is_expired() or result.metadata.get("superseded"):
-                            continue
-                        mem_fp = _trigram_fingerprint(result.content)
-                        sim = _trigram_jaccard(query_fp, mem_fp)
-                        if sim >= _FAST_PATH_MIN_OVERLAP:
-                            matches.append((sim, result))
-                            seen_ids.add(result.id)
-            except Exception as e:
-                logger.debug("Fast-path SQL lookup failed: %s", e)
-
-        if not matches:
-            return []
-        matches.sort(key=lambda x: x[0], reverse=True)
-        results = []
-        for sim, mem in matches[:limit]:
-            mem.relevance = round(sim, 3)
-            results.append(mem)
-        return results
-
-    def _check_hot_tier(self, query_text: str, limit: int = 10) -> List[MemoryResult]:
-        """Check hot memory tier (#2) for quick matches."""
-        if not self._hot_memories:
-            return []
-        query_words = [w for w in query_text.lower().split() if len(w) > 2]
-        if not query_words:
-            return []
-        matches: List[Tuple[float, MemoryResult]] = []
-        for nid, mem in self._hot_memories.items():
-            if mem.is_expired() or mem.metadata.get("superseded"):
-                continue
-            overlap = self._word_overlap(query_words, (mem.content or "").lower())
-            if overlap >= 0.4:
-                matches.append((overlap, mem))
-        if not matches:
-            return []
-        matches.sort(key=lambda x: x[0], reverse=True)
-        results = []
-        for overlap, mem in matches[:limit]:
-            result = MemoryResult(
-                id=mem.id, content=mem.content, metadata=mem.metadata,
-                created_at=mem.created_at, access_count=mem.access_count,
-                last_accessed=mem.last_accessed, ttl_seconds=mem.ttl_seconds,
-                relevance=round(overlap, 3),
-            )
-            results.append(result)
-        return results
-
-    def _refresh_hot_cache(self) -> None:
-        """Refresh the hot memory cache (#2) with top memories by access_count."""
-        try:
-            rows = self._conn.execute(
-                """SELECT node_id, content, metadata, created_at,
-                          access_count, last_accessed, ttl_seconds
-                   FROM memories WHERE access_count > 0
-                     AND (status IS NULL OR status != 'superseded')
-                   ORDER BY access_count DESC LIMIT ?""",
-                (_HOT_CACHE_SIZE,),
-            ).fetchall()
-            new_hot: Dict[str, MemoryResult] = {}
-            for row in rows:
-                result = self._row_to_result(row)
-                if not result.is_expired():
-                    new_hot[result.id] = result
-            self._hot_memories = new_hot
-            self._hot_cache_ts = _time.monotonic()
-        except Exception as e:
-            logger.debug("Hot cache refresh failed: %s", e)
 
     def clear_session_cache(self, session_id: str) -> None:
         """Clear session affinity cache (#2) when session ends."""

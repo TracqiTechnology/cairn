@@ -184,7 +184,7 @@ def test_pass2_project_briefing_knowledge_types_and_dedup(monkeypatch):
 
     _patch_builder(monkeypatch, fake_builder)
 
-    block = H._do_surface({"tool_input": json.dumps({"file_path": "/repo/x.py"}),
+    block = H._do_surface({"tool_input": json.dumps({"file_path": "/Users/k/Projects/tracqi-web/x.py"}),
                            "project": "/Users/k/Projects/tracqi-web"})
 
     p2 = captured[1]
@@ -192,7 +192,9 @@ def test_pass2_project_briefing_knowledge_types_and_dedup(monkeypatch):
     assert p2["event_types"] is H._KNOWLEDGE_SURFACE_TYPES
     assert p2["exclude_ids"] == {"f1-full-id"}
     assert "tracqi web" in p2["task"]  # _natural_tokens splits the hyphen
-    assert p2["scope"]["project"] == "/Users/k/Projects/tracqi-web"
+    # The scope is the project's slug, never the directory the client sent
+    # (see test_hook_surfacing_scope.py for the end-to-end behaviour).
+    assert p2["scope"]["project"] == "tracqi-web"
     assert "ship dashboards" in block
 
 

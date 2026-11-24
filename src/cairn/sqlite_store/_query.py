@@ -1,5 +1,6 @@
 """Query pipeline mixin for SQLiteStore."""
 
+import json
 import logging
 import math
 import os
@@ -10,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
+from cairn.types import all_tags
 from ._types import (
     MemoryResult,
     SurfacingContext,
@@ -86,6 +88,8 @@ class RetrievalContext:
     # cache / timing
     cache_key: Any
     now_mono: float
+    # caller does its own access/log accounting (see QueryMixin.record_surfacing)
+    ambient: bool = False
     # --- mutable accumulators (populated in place by phases) ---
     all_results: Dict[str, "MemoryResult"] = field(default_factory=dict)
     node_scores: Dict[str, float] = field(default_factory=dict)
@@ -126,8 +130,15 @@ class QueryMixin:
         valid_at: Optional[str] = None,
         _is_retry: bool = False,
         query_embedding: Optional[List[float]] = None,
+        ambient: bool = False,
     ) -> List[MemoryResult]:
         """Search memories using vector similarity + text matching.
+
+        ``ambient=True`` is for callers that render only part of what comes
+        back (the context-packet builder behind hook surfacing): the query then
+        leaves no access bump, no implicit-feedback context and no query_log
+        row, and the caller reports what it actually showed through
+        :meth:`record_surfacing`. Being a retrieval candidate is not use.
 
         When context_file or context_tags are provided, results whose tags,
         project, or file paths overlap with the current context receive a
@@ -142,8 +153,6 @@ class QueryMixin:
             _QUERY_CACHE_MAX,
             _QUERY_CACHE_TTL_S,
             _QUERY_CACHE_WARM_TTL_S,
-            _HOT_CACHE_REFRESH_S,
-            _SESSION_CACHE_MAX,
             _CLEANUP_INTERVAL,
         )
         import cairn.sqlite_store._types as _types_mod
@@ -217,6 +226,7 @@ class QueryMixin:
                         agent_type=agent_type, query_hint=query_hint,
                         surfacing_context=surfacing_context,
                         temporal_boost_only=temporal_boost_only,
+                        ambient=ambient,
                     )
                     for r in sq_results:
                         if r.id not in merged or r.relevance > merged[r.id].relevance:
@@ -244,29 +254,6 @@ class QueryMixin:
             finally:
                 self._in_decomposition = False
 
-        if (now_mono - self._hot_cache_ts) > _HOT_CACHE_REFRESH_S:
-            self._refresh_hot_cache()
-        fast_path_results = self._fast_path_lookup(query_text, limit=limit)
-        if fast_path_results:
-            self.stats["fast_path_hits"] = self.stats.get("fast_path_hits", 0) + 1
-            if _cache_key is not None:
-                with self._cache_lock:
-                    self._query_cache[_cache_key] = (now_mono, fast_path_results, 0.9)
-                    while len(self._query_cache) > _QUERY_CACHE_MAX:
-                        self._query_cache.popitem(last=False)
-            if session_id:
-                self._session_cache[session_id] = fast_path_results
-                if len(self._session_cache) > _SESSION_CACHE_MAX:
-                    # Evict oldest entry (first inserted)
-                    try:
-                        oldest = next(iter(self._session_cache))
-                        del self._session_cache[oldest]
-                    except StopIteration:
-                        pass
-            return fast_path_results
-        hot_results = self._check_hot_tier(query_text, limit=limit)
-        if hot_results:
-            self.stats["hot_cache_hits"] = self.stats.get("hot_cache_hits", 0) + 1
         query_intent = self._classify_query_intent(query_text)
         _intent_key = f"intent_{query_intent.value}" if query_intent else "intent_none"
         self.stats[_intent_key] = self.stats.get(_intent_key, 0) + 1
@@ -307,13 +294,8 @@ class QueryMixin:
             skip_vec=skip_vec, query_embedding=query_embedding,
             pw_vec=pw_vec, pw_text=pw_text, pw_word=pw_word, pw_ctx=pw_ctx, pw_graph=pw_graph,
             ctx_min_vec=ctx_min_vec, ctx_min_text=ctx_min_text, ctx_min_composite=ctx_min_composite,
-            cache_key=_cache_key, now_mono=now_mono,
+            cache_key=_cache_key, now_mono=now_mono, ambient=ambient,
         )
-
-        # Seed with hot cache results (#2) — bypass RRF, merge later
-        for hr in hot_results:
-            ctx.all_results[hr.id] = hr
-            ctx.node_scores[hr.id] = hr.relevance * 0.8
 
         # Phase 1: Vector similarity search
         ctx.query_emb = self._query_phase_vec(ctx)
@@ -797,7 +779,7 @@ class QueryMixin:
             for nid in list(node_scores.keys()):
                 node = all_results[nid]
                 content_lower = node.content.lower()
-                tag_text = " ".join(str(t).lower() for t in (node.metadata.get("tags") or []))
+                tag_text = " ".join(str(t).lower() for t in all_tags(node.metadata))
                 searchable = content_lower + " " + tag_text
                 word_ratio = self._word_overlap(_query_words, searchable)
                 if word_ratio > 0:
@@ -844,6 +826,22 @@ class QueryMixin:
             if _m.get("superseded") or _m.get("archived"):
                 del all_results[nid]
                 node_scores.pop(nid, None)
+        # The lifecycle `status` column is authoritative; the metadata flags
+        # above are a convenience copy that only some writers set. A row
+        # archived or superseded through `status` alone must not surface.
+        if all_results:
+            try:
+                _ids = list(all_results.keys())
+                _ph = ",".join("?" * len(_ids))
+                for (nid,) in self._conn.execute(
+                    f"SELECT node_id FROM memories WHERE node_id IN ({_ph}) "
+                    f"AND status IN ('superseded', 'archived')",
+                    _ids,
+                ).fetchall():
+                    all_results.pop(nid, None)
+                    node_scores.pop(nid, None)
+            except Exception as e:
+                logger.debug("status filter failed: %s", e)
 
         # Bi-temporal point-in-time filter
         if valid_at and all_results:
@@ -938,7 +936,7 @@ class QueryMixin:
             if context_set:
                 for nid in list(node_scores.keys()):
                     node = all_results[nid]
-                    node_tags = set(str(t).lower() for t in (node.metadata.get("tags") or []))
+                    node_tags = set(str(t).lower() for t in all_tags(node.metadata))
                     node_project = (node.metadata.get("project") or "").lower()
                     node_content_lower = node.content.lower()
 
@@ -1376,7 +1374,7 @@ class QueryMixin:
                         # Fallback: vec result below threshold can survive
                         # if content + tags have strong word overlap with query
                         content_lower = n.content.lower()
-                        tag_text = " ".join(str(t).lower() for t in (n.metadata.get("tags") or []))
+                        tag_text = " ".join(str(t).lower() for t in all_tags(n.metadata))
                         searchable = content_lower + " " + tag_text
                         if self._word_overlap(query_words, searchable) >= ctx_min_text:
                             filtered.append(n)
@@ -1439,8 +1437,10 @@ class QueryMixin:
                     pass
 
         # --- A/B feedback tracking: record retrieval context for returned results ---
+        # (skipped for ambient callers: a candidate the caller may never show
+        # must not earn "retrieval-then-store" implicit feedback)
         with self._cache_lock:
-            for n in deduped:
+            for n in ([] if ctx.ambient else deduped):
                 self._recent_query_context[n.id] = {
                     "query_text": query_text[:200],
                     "query_hint": query_hint,
@@ -1453,7 +1453,7 @@ class QueryMixin:
                 self._recent_query_context.popitem(last=False)
 
         # --- Batch access_count + retrieval_count increment for returned results ---
-        if deduped:
+        if deduped and not ctx.ambient:
             _returned_ids = [n.id for n in deduped]
             _now = datetime.now(timezone.utc).isoformat()
             try:
@@ -1471,7 +1471,7 @@ class QueryMixin:
         # --- Durable query log: real-query corpus for retrieval eval ---
         # Deliberately outside `if deduped:` — zero-result queries are signal.
         # Call-time env read so tests/eval runs can disable per-case.
-        if os.environ.get("CAIRN_QUERY_LOG", "1") != "0":
+        if os.environ.get("CAIRN_QUERY_LOG", "1") != "0" and not ctx.ambient:
             try:
                 _sc = ctx.surfacing_context
                 _sc_str = (
@@ -1511,6 +1511,58 @@ class QueryMixin:
         return deduped, _confidence
 
 
+
+    def record_surfacing(
+        self,
+        *,
+        query_text: str,
+        surfacing_context: Any = None,
+        session_id: Optional[str] = None,
+        project: Optional[str] = None,
+        surfaced_ids: Optional[List[str]] = None,
+        result_count: int = 0,
+        top_score: float = 0.0,
+    ) -> None:
+        """Account for one ambient surfacing: what was asked, in which project
+        and session, and which memories were actually rendered.
+
+        Only the rendered memories are marked accessed. Access counts feed
+        decay and forgetting; when every retrieval candidate counted, the
+        surfacing loop kept whatever it kept retrieving alive — including rows
+        its own scope filter then threw away. The log row (with the project
+        and the rendered ids) is what `cairn doctor` reads to tell whether
+        surfacing is showing a session its own project's knowledge.
+        """
+        surfaced_ids = list(surfaced_ids or [])
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            if surfaced_ids:
+                try:
+                    ph = ",".join("?" * len(surfaced_ids))
+                    self._conn.execute(
+                        f"UPDATE memories SET access_count = access_count + 1, "
+                        f"retrieval_count = COALESCE(retrieval_count, 0) + 1, "
+                        f"last_accessed = ? WHERE node_id IN ({ph})",
+                        [now] + surfaced_ids,
+                    )
+                except Exception:
+                    logger.debug("surfacing access update failed", exc_info=True)
+            if os.environ.get("CAIRN_QUERY_LOG", "1") != "0":
+                try:
+                    self._conn.execute(
+                        "INSERT INTO query_log (ts, query_text, surfacing_context, session_id, "
+                        "result_count, top_score, project, surfaced_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            now, (query_text or "")[:500],
+                            str(getattr(surfacing_context, "value", surfacing_context))
+                            if surfacing_context is not None else None,
+                            session_id, int(result_count), round(float(top_score), 4),
+                            project or None, json.dumps(surfaced_ids),
+                        ),
+                    )
+                except Exception:
+                    logger.debug("surfacing query_log insert failed", exc_info=True)
+            self._commit()
 
     def _compute_cluster_boosts(
         self, query_embedding: List[float],

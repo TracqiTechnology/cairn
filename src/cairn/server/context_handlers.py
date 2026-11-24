@@ -15,6 +15,7 @@ import inspect
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+from cairn.project_scope import resolve_project
 from cairn.server.responses import mcp_error, mcp_response
 
 logger = logging.getLogger("cairn.server.context_handlers")
@@ -277,10 +278,18 @@ def _packet_query_text(task: str, files: List[str]) -> str:
     if task:
         parts.append(task)
     for file_path in files:
-        parts.append(_natural_tokens(os.path.basename(file_path)))
+        candidates = [_natural_tokens(os.path.basename(file_path))]
         parent = os.path.basename(os.path.dirname(file_path))
         if parent:
-            parts.append(_natural_tokens(parent))
+            candidates.append(_natural_tokens(parent))
+        # A caller that already derived the task from the file (the surfacing
+        # hook) must not get "pr body scratchpad pr body scratchpad": repeated
+        # tokens only distort lexical scoring.
+        covered = f" {' '.join(parts)} "
+        for candidate in candidates:
+            if candidate and f" {candidate} " not in covered:
+                parts.append(candidate)
+                covered = f" {' '.join(parts)} "
     return " ".join(p for p in parts if p).strip()
 
 
@@ -791,6 +800,9 @@ def build_context_packet(
     Defaults preserve the MCP tool behavior exactly."""
     files = files or []
     scope_flat = _flatten_scope(scope)
+    # Callers hand us whatever they know — a slug, a checkout, a worktree
+    # path. Memories are scoped by slug, so compare slugs (cairn.project_scope).
+    scope_flat["project"] = resolve_project(scope_flat.get("project")) or None
     mode = mode if mode in _PACKET_MODE_TO_SURFACING else "before_edit"
     budget_tokens = _coerce_packet_budget(budget_tokens)
     max_sensitivity = max_sensitivity if max_sensitivity in _SENSITIVITY_ORDER else "restricted"
@@ -815,14 +827,22 @@ def build_context_packet(
         "entity_id": scope_flat.get("entity_id"),
         "surfacing_context": surfacing_context,
         "max_sensitivity": max_sensitivity,
+        # The packet does its own accounting (record_surfacing below): only
+        # memories that are actually rendered count as accessed.
+        "ambient": True,
     }
     try:
         query_params = inspect.signature(db.query).parameters
     except Exception:
         query_params = {}
-    if query_params and "max_sensitivity" not in query_params:
-        query_kwargs.pop("max_sensitivity", None)
+    for optional in ("max_sensitivity", "ambient"):
+        if query_params and optional not in query_params:
+            query_kwargs.pop(optional, None)
     seeds = db.query(query_text, **query_kwargs)
+    seed_count_raw = len(seeds)
+    seed_top_score = max(
+        (float(getattr(s, "relevance", 0.0) or 0.0) for s in seeds), default=0.0
+    )
     if min_seed_relevance > 0:
         seeds = [
             s for s in seeds
@@ -989,6 +1009,20 @@ def build_context_packet(
         if receipt["id"] in render_rank:
             receipt["rendered"] = True
             receipt["render_rank"] = render_rank[receipt["id"]]
+    if hasattr(db, "record_surfacing"):
+        try:
+            db.record_surfacing(
+                query_text=query_text,
+                surfacing_context=surfacing_context,
+                session_id=scope_flat.get("session_id"),
+                project=scope_flat.get("project"),
+                surfaced_ids=used_ids,
+                result_count=seed_count_raw,
+                top_score=seed_top_score,
+            )
+        except Exception as exc:
+            logger.debug("context_packet: surfacing accounting failed: %s", exc)
+
     metrics = {
         "mode": mode,
         "seed_count": len(seeds),
