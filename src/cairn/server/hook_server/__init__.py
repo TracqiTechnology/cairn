@@ -22,9 +22,10 @@ Design goals (driven by the historical failure mode — see ~/.cairn/LESSONS.md)
   (the old server logged every 15s watchdog ping as ``unknown``, growing
   hooks.log unbounded).
 
-Three hooks are handled: ``surface_memories`` (synchronous block render),
-``pre_compact_capture`` and ``session_end`` (fire-and-forget background
-capture).  Every other hook name returns an empty no-op response so wiring an
+Five hooks are handled: ``surface_memories`` (file edits), ``surface_prompt``
+(the user's prompt) and ``surface_error`` (a failed Bash command) render a
+block synchronously; ``pre_compact_capture`` and ``session_end`` are
+fire-and-forget background capture.  Every other hook name returns an empty no-op response so wiring an
 unexpected hook can never do harm.
 """
 from __future__ import annotations
@@ -81,6 +82,27 @@ _last_project_surfaced: Dict[str, float] = {}
 _KNOWLEDGE_SURFACE_TYPES = frozenset({
     "decision", "lesson_learned", "constraint", "advisor_insight", "user_preference",
 })
+
+# What a prompt can recall: durable knowledge plus known error fixes.
+_PROMPT_SURFACE_TYPES = _KNOWLEDGE_SURFACE_TYPES | frozenset({"error_pattern"})
+
+# What a failed command can recall: known failures and their fixes only.
+_ERROR_SURFACE_TYPES = frozenset({"error_pattern", "lesson_learned"})
+
+# A prompt shorter than this ("go ahead", "yes") describes no information need.
+_MIN_PROMPT_WORDS = 3
+_MAX_QUERY_CHARS = 1000
+
+# (session, error signature) -> monotonic time last surfaced. A retry loop on
+# the same failure must not re-inject the same fix every attempt.
+_last_error_surfaced: Dict[str, float] = {}
+_ERROR_DEBOUNCE_S = 600.0
+
+_ERROR_LINE_RE = re.compile(
+    r"error|exception|fail|fatal|denied|not found|cannot|can't|unable|refused|traceback",
+    re.IGNORECASE,
+)
+_EXIT_CODE_LINE_RE = re.compile(r"^\s*exit code \d+\s*$", re.IGNORECASE)
 
 _TOKEN_SPLIT_RE = re.compile(r"[_\-.\s]+")
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -277,10 +299,25 @@ def _do_surface(payload: Dict[str, Any]) -> str:
         except Exception as e:
             logger.debug("surface pass 2 failed: %s", e)
 
+    return _fit_block(lines, budget)
+
+
+def _fit_block(lines: list, budget: int) -> str:
+    """Join packet lines under the character budget, never ending on a
+    dangling header/section line with no entries under it."""
     if not lines:
         return ""
 
-    # Enforce the overall character budget across both packets.
+    def _is_header(ln: str) -> bool:
+        return ln.rstrip().endswith(":") and not ln.lstrip().startswith("- ")
+
+    def _next_content(i: int) -> str:
+        return next((ln for ln in lines[i + 1:] if ln.strip()), "")
+
+    # A section header whose next non-blank line is another header (or
+    # nothing) has no entries under it.
+    lines = [ln for i, ln in enumerate(lines)
+             if not (_is_header(ln) and (not _next_content(i) or _is_header(_next_content(i))))]
     out: list = []
     used = 0
     for line in lines:
@@ -288,11 +325,101 @@ def _do_surface(payload: Dict[str, Any]) -> str:
             break
         out.append(line)
         used += len(line) + 1
-    # Never end on a dangling header/section line with no entries under it.
     while out and (out[-1].startswith("[MEMORY") or out[-1].rstrip().endswith(":")
                    or not out[-1].strip()):
         out.pop()
     return "\n".join(out) if out else ""
+
+
+def _surface_query(payload: Dict[str, Any], *, task: str, mode: str,
+                   event_types: frozenset) -> str:
+    """One scoped packet query for the session's project, rendered under the
+    hook budget. Fail-open: any error is an empty block."""
+    cfg = _cfg()
+    budget = int(cfg["max_block_chars"])
+    try:
+        import cairn.bridge as _bridge
+        from cairn.project_scope import resolve_project
+        from cairn.server import context_handlers as _ctx
+
+        project = resolve_project(payload.get("cwd") or payload.get("project") or "")
+        # Project first; an empty result retries across the whole store, since
+        # infra knowledge lives under whichever project hit it first.
+        for scope_project in ([project, None] if project else [None]):
+            pkt = _ctx.build_context_packet(
+                _bridge._get_store(),
+                task=task,
+                scope={"project": scope_project, "session_id": payload.get("session_id") or None},
+                mode=mode,
+                budget_tokens=max(120, budget // 4),
+                include_receipt=False,
+                min_seed_relevance=float(cfg["relevance_floor"]),
+                event_types=event_types,
+            )
+            try:
+                from cairn.telemetry import track_context_packet
+                track_context_packet(pkt.get("metrics"), surface="hook")
+            except Exception:
+                pass
+            if pkt.get("memories_used"):
+                return _fit_block(pkt["packet_markdown"].splitlines(), budget)
+        return ""
+    except Exception as e:
+        logger.debug("surface %s query failed: %s", mode, e)
+        return ""
+
+
+def _do_surface_prompt(payload: Dict[str, Any]) -> str:
+    """UserPromptSubmit: recall what the store knows about the user's request.
+
+    The prompt is the most direct statement of what the agent is about to
+    need, so it is the query. Prompts that carry no information need (short
+    acknowledgements, slash commands) are skipped without a query."""
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt or prompt.startswith("/") or len(prompt.split()) < _MIN_PROMPT_WORDS:
+        return ""
+    return _surface_query(payload, task=prompt[:_MAX_QUERY_CHARS], mode="command",
+                          event_types=_PROMPT_SURFACE_TYPES)
+
+
+def _error_signature(error: str) -> str:
+    """The lines of a failure that say what went wrong, without the exit-code
+    banner or the stack frames under them."""
+    lines = [ln.strip() for ln in error.splitlines()
+             if ln.strip() and not _EXIT_CODE_LINE_RE.match(ln)]
+    hits = [ln for ln in lines if _ERROR_LINE_RE.search(ln)]
+    picked = hits[:3] if hits else lines[-3:]
+    return " ".join(picked)[:400]
+
+
+def _do_surface_error(payload: Dict[str, Any]) -> str:
+    """PostToolUseFailure on Bash: recall known fixes for this failure."""
+    if payload.get("tool_name") != "Bash" or payload.get("is_interrupt"):
+        return ""
+    signature = _error_signature(str(payload.get("error") or ""))
+    if not signature:
+        return ""
+
+    key = f"{payload.get('session_id') or ''}|{re.sub(r'[0-9]+', '#', signature)}"
+    now = time.monotonic()
+    prev = _last_error_surfaced.get(key)
+    if prev is not None and now - prev < _ERROR_DEBOUNCE_S:
+        return ""
+    if len(_last_error_surfaced) >= _MAX_DEBOUNCE_ENTRIES:
+        del _last_error_surfaced[min(_last_error_surfaced, key=_last_error_surfaced.get)]
+    _last_error_surfaced[key] = now
+
+    command = ""
+    ti = payload.get("tool_input")
+    if isinstance(ti, str):
+        try:
+            ti = json.loads(ti)
+        except Exception:
+            ti = {}
+    if isinstance(ti, dict):
+        command = str(ti.get("command") or "").split("\n", 1)[0][:120]
+    task = f"{signature} {command}".strip()
+    return _surface_query(payload, task=task, mode="debug", event_types=_ERROR_SURFACE_TYPES)
 
 
 # --------------------------------------------------------------------------
@@ -445,14 +572,23 @@ async def _dispatch(hook: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         except Exception as e:
             logger.debug("pre_compact dispatch failed: %s", e)
         return {"output": "", "exit_code": 0}
-    if hook != "surface_memories":
+    worker_name = _SURFACE_WORKERS.get(hook)
+    if worker_name is None:
         return {"output": "", "exit_code": 0}
     try:
-        block = await _surface_within_budget(payload)
+        block = await _surface_within_budget(payload, globals()[worker_name])
     except Exception as e:  # never propagate to the session
-        logger.debug("surface_memories failed: %s", e)
+        logger.debug("%s failed: %s", hook, e)
         block = ""
     return {"output": block or "", "exit_code": 0}
+
+
+# Hook name -> synchronous worker (looked up by name at dispatch time).
+_SURFACE_WORKERS = {
+    "surface_memories": "_do_surface",
+    "surface_prompt": "_do_surface_prompt",
+    "surface_error": "_do_surface_error",
+}
 
 
 def _collect_late_block(key: str) -> str:
@@ -467,7 +603,7 @@ def _collect_late_block(key: str) -> str:
         return ""
 
 
-async def _surface_within_budget(payload: Dict[str, Any]) -> str:
+async def _surface_within_budget(payload: Dict[str, Any], worker=None) -> str:
     """Run surfacing in the DB executor, but never keep the edit waiting past
     ``surface.budget_ms``. The executor is shared with stores, maintenance and
     LLM-backed jobs, and the embedder reloads after idling, so a call can take
@@ -478,7 +614,7 @@ async def _surface_within_budget(payload: Dict[str, Any]) -> str:
 
     key = str(payload.get("session_id") or payload.get("project") or "")
     late = _collect_late_block(key)
-    future = loop.run_in_executor(_SQLITE_EXECUTOR, _do_surface, payload)
+    future = loop.run_in_executor(_SQLITE_EXECUTOR, worker or _do_surface, payload)
     budget_s = float(_cfg().get("budget_ms", 0) or 0) / 1000.0
     if budget_s <= 0:
         block = await future

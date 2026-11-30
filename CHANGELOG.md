@@ -10,7 +10,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Fixes from an audit of a store that had run for four months (3,500 memories,
 13,400 logged queries).
 
+### Added
+- **Prompt surfacing.** A `UserPromptSubmit` hook (`surface_prompt`) queries
+  the store with the user's prompt and injects up to the hook budget of
+  decisions, lessons, constraints, preferences and error patterns. Prompts
+  under three words and slash commands are skipped.
+- **Error surfacing.** A `PostToolUseFailure` hook on Bash (`surface_error`)
+  matches the failing lines of the error against error patterns and lessons.
+  The same failure is surfaced once per session per 10 minutes.
+- Both query the session's project first and fall back to the whole store
+  when the project has nothing, since infrastructure knowledge is stored under
+  whichever project hit it first.
+
 ### Fixed
+- **Surfaced memory never reached the agent.** Claude Code delivers plain
+  hook stdout to the model only for `UserPromptSubmit` and `SessionStart`;
+  PostToolUse stdout is shown in the transcript only. Every file-edit block
+  was invisible to the agent (0 of 278 sessions with surfaced blocks cited a
+  surfaced id). `fast_hook.py` now returns context as
+  `hookSpecificOutput.additionalContext`.
+- Surfaced blocks no longer contain section headers with no entries.
 - **Automatic supersession hid valid memories.** Three separate paths
   superseded any same-type neighbour at cosine 0.75-0.88 with no project
   check — bars that predate gte-modernbert, on which the median decision

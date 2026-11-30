@@ -236,6 +236,22 @@ def _log_timing(hook_name, elapsed_ms, mode):
         pass
 
 
+# Events whose hook output Claude Code delivers to the model only as
+# hookSpecificOutput.additionalContext JSON. Plain stdout from PostToolUse and
+# PostToolUseFailure is shown in the transcript and never reaches the model.
+_CONTEXT_EVENTS = {"PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "SessionStart"}
+
+
+def _emit_context(text, payload):
+    """Print informational hook output so the model actually receives it."""
+    event = payload.get("hook_event_name")
+    if event in _CONTEXT_EVENTS:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": event, "additionalContext": text}}))
+    else:
+        print(text)
+
+
 def _parse_payload():
     """Build payload from env vars + stdin JSON."""
     payload = {
@@ -326,7 +342,10 @@ def main():
                 if r.get("exit_code") and not exit_code:
                     exit_code = r["exit_code"]
             if outputs:
-                print("\n".join(outputs))
+                if exit_code:
+                    print("\n".join(outputs))
+                else:
+                    _emit_context("\n".join(outputs), payload)
             if exit_code and blocking_outputs:
                 print("\n".join(blocking_outputs), file=sys.stderr)
             _log_timing("+".join(hook_names), elapsed_ms, "daemon")
@@ -334,9 +353,11 @@ def main():
                 sys.exit(exit_code)
         else:
             if result.get("output"):
-                print(result["output"])
                 if result.get("exit_code"):
+                    print(result["output"])
                     print(result["output"], file=sys.stderr)
+                else:
+                    _emit_context(result["output"], payload)
             _log_timing(hook_names[0], elapsed_ms, "daemon")
             exit_code = result.get("exit_code")
             if exit_code:

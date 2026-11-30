@@ -213,6 +213,132 @@ def test_pass2_debounced_per_project(monkeypatch):
     assert len(planning_calls) == 1, "project briefing must fire once per window"
 
 
+def test_surface_prompt_queries_the_prompt_text(monkeypatch):
+    """The user's prompt is the best description of what the agent is about
+    to need; it is the query, scoped to the session's project."""
+    monkeypatch.setattr(H, "_cfg", lambda: _base_cfg())
+    captured = []
+
+    def fake_builder(db, **kw):
+        captured.append(kw)
+        return _fake_packet("[MEMORY_CONTEXT] prompt\n- `l1` release the lease in a finally block", ["l1-full"])
+
+    _patch_builder(monkeypatch, fake_builder)
+    prompt = "why do roboranch emulator leases leak when connected tests fail"
+    block = H._do_surface_prompt({"prompt": prompt, "cwd": "/Users/k/Projects/tracqi-web", "session_id": "s1"})
+
+    assert len(captured) == 1
+    kw = captured[0]
+    assert prompt in kw["task"]
+    assert kw["scope"]["project"] == "tracqi-web"
+    assert kw["min_seed_relevance"] == pytest.approx(0.30)
+    assert "session_summary" not in kw["event_types"]
+    assert "task_completion" not in kw["event_types"]
+    assert "error_pattern" in kw["event_types"]
+    assert "release the lease" in block
+
+
+@pytest.mark.parametrize("prompt", ["go ahead", "yes", "/model", "", "   "])
+def test_surface_prompt_skips_prompts_with_nothing_to_search(monkeypatch, prompt):
+    monkeypatch.setattr(H, "_cfg", lambda: _base_cfg())
+    calls = []
+    _patch_builder(monkeypatch, lambda db, **kw: calls.append(kw) or _fake_packet("x", ["a"]))
+    assert H._do_surface_prompt({"prompt": prompt, "cwd": "/repo"}) == ""
+    assert calls == []
+
+
+def test_surface_error_matches_failed_bash_against_error_knowledge(monkeypatch):
+    """A failed command is the most precise moment to recall a known fix."""
+    H._last_error_surfaced.clear()
+    monkeypatch.setattr(H, "_cfg", lambda: _base_cfg())
+    captured = []
+
+    def fake_builder(db, **kw):
+        captured.append(kw)
+        return _fake_packet("[MEMORY_CONTEXT] error\n- `e1` run npm ci after switching node", ["e1-full"])
+
+    _patch_builder(monkeypatch, fake_builder)
+    payload = {
+        "hook_event_name": "PostToolUseFailure",
+        "tool_name": "Bash",
+        "tool_input": json.dumps({"command": "npm test"}),
+        "error": "Exit code 1\nnode:internal/modules\nError: Cannot find module 'express'\n    at Module._resolve (node:internal)",
+        "cwd": "/Users/k/Projects/tracqi-web",
+        "session_id": "s1",
+    }
+    block = H._do_surface_error(payload)
+
+    kw = captured[0]
+    assert kw["mode"] == "debug"
+    assert kw["event_types"] == H._ERROR_SURFACE_TYPES
+    assert "Cannot find module 'express'" in kw["task"]
+    assert kw["scope"]["project"] == "tracqi-web"
+    assert "npm ci" in block
+
+    # The same failure again in the same session is not re-surfaced.
+    assert H._do_surface_error(payload) == ""
+    assert len(captured) == 1
+
+
+def test_surface_prompt_falls_back_to_whole_store_when_project_has_nothing(monkeypatch):
+    """Infra knowledge (device pools, CI, release trains) is stored under
+    whichever project hit it first, and some repos resolve to a different slug
+    than their memories carry (OBD2 -> "obd2", memories -> "obd2-android").
+    An empty project-scoped result retries across the whole store."""
+    monkeypatch.setattr(H, "_cfg", lambda: _base_cfg())
+    scopes = []
+
+    def fake_builder(db, **kw):
+        scopes.append(kw["scope"]["project"])
+        if kw["scope"]["project"]:
+            return _fake_packet()
+        return _fake_packet("[MEMORY_CONTEXT] p\n- `r1` roboranch leaks leases on failed cleanup", ["r1-full"])
+
+    _patch_builder(monkeypatch, fake_builder)
+    block = H._do_surface_prompt({"prompt": "connected tests leak emulator leases",
+                                  "cwd": "/Users/k/Projects/tracqi-web"})
+    assert scopes == ["tracqi-web", None]
+    assert "roboranch leaks leases" in block
+
+
+def test_fit_block_drops_empty_section_headers():
+    md = ["[MEMORY_CONTEXT] p", "Lessons:", "Prior Decisions:", "- `d1` keep it", "Errors:"]
+    assert H._fit_block(md, 500) == "[MEMORY_CONTEXT] p\nPrior Decisions:\n- `d1` keep it"
+    # The packet renderer separates sections with blank lines.
+    md = ["[MEMORY_CONTEXT] p", "", "Lessons:", "", "Prior Decisions:", "- `d1` keep it"]
+    assert "Lessons:" not in H._fit_block(md, 500)
+
+
+def test_surface_error_ignores_non_bash_and_empty_errors(monkeypatch):
+    H._last_error_surfaced.clear()
+    monkeypatch.setattr(H, "_cfg", lambda: _base_cfg())
+    calls = []
+    _patch_builder(monkeypatch, lambda db, **kw: calls.append(kw) or _fake_packet("x", ["a"]))
+    assert H._do_surface_error({"tool_name": "Edit", "error": "Error: old_string not found", "cwd": "/repo"}) == ""
+    assert H._do_surface_error({"tool_name": "Bash", "error": "", "cwd": "/repo"}) == ""
+    assert H._do_surface_error({"tool_name": "Bash", "error": "boom", "is_interrupt": True, "cwd": "/repo"}) == ""
+    assert calls == []
+
+
+def test_dispatch_routes_prompt_and_error_hooks(monkeypatch):
+    monkeypatch.setattr(H, "_do_surface_prompt", lambda p: "[MEMORY_CONTEXT] from prompt")
+    monkeypatch.setattr(H, "_do_surface_error", lambda p: "[MEMORY_CONTEXT] from error")
+    monkeypatch.setattr(H, "_cfg", lambda: _base_cfg(budget_ms=0))
+    r1 = asyncio.run(H._dispatch("surface_prompt", {"prompt": "x", "session_id": "a"}))
+    r2 = asyncio.run(H._dispatch("surface_error", {"error": "x", "session_id": "b"}))
+    assert r1 == {"output": "[MEMORY_CONTEXT] from prompt", "exit_code": 0}
+    assert r2 == {"output": "[MEMORY_CONTEXT] from error", "exit_code": 0}
+
+
+def test_manifest_wires_prompt_and_error_surfacing():
+    from cairn.cli import DATA_DIR
+    manifest = json.loads((DATA_DIR / "hooks-core.json").read_text())
+    prompt_scripts = [h["script"] for h in manifest["UserPromptSubmit"]]
+    assert "fast_hook.py surface_prompt" in prompt_scripts
+    failure = manifest["PostToolUseFailure"]
+    assert any(h["script"] == "fast_hook.py surface_error" and h["matcher"] == "Bash" for h in failure)
+
+
 def test_surface_fail_open_when_builder_raises(monkeypatch):
     _reset_debounce()
     monkeypatch.setattr(H, "_cfg", lambda: _base_cfg())
