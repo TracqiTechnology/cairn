@@ -18,6 +18,8 @@ MAX_SUMMARY_CHARS = 280
 _WS_RE = re.compile(r"\s+")
 # A sentence ends at . ! or ? followed by whitespace (not "v1.5" or "e.g.x").
 _SENTENCE_END_RE = re.compile(r"[.!?](?=\s)")
+# Periods that end an abbreviation or a list number, not a sentence.
+_FALSE_END_RE = re.compile(r"(?:\b(?:e\.g|i\.e|etc|vs|approx|cf|incl|no)\.|(?:^|\s)\d{1,2}\.)$", re.IGNORECASE)
 
 
 def _one_line(text: str) -> str:
@@ -31,7 +33,8 @@ def cap_summary(text: str, limit: int = MAX_SUMMARY_CHARS) -> str:
     if len(line) <= limit:
         return line
     window = line[: limit + 1]
-    ends = [m.end() for m in _SENTENCE_END_RE.finditer(window) if m.end() <= limit]
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(window)
+            if m.end() <= limit and not _FALSE_END_RE.search(window[: m.end()])]
     # Prefer a whole sentence when it keeps at least a third of the budget.
     if ends and ends[-1] >= limit // 3:
         return window[: ends[-1]].strip()

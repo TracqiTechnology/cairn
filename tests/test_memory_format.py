@@ -116,3 +116,18 @@ def test_packet_renders_the_summary(store):
     )
     assert "Leaderboard eligibility must use the 12-step rule." in md
     assert "LeaderboardSubmissionUiState mapped" not in md
+
+
+@pytest.mark.parametrize("text,bad_end", [
+    ("Studio iOS sim pool starvation: maxBooted=4 counts ALL booted simulators on the host. "
+     "Interactive sims left booted (e.g. ds-v2-foundation, iPhone 17e obd2-gauges) count against the pool "
+     "and starve CI, so release every lease and shut down private simulators before running pooled tests, "
+     "including the ones Xcode boots for previews.", "(e.g."),
+    ("RESOLVED: demo account receives no alerts, four stacked defects each hiding the next one, push "
+     "confirmed working on the eleventh with notifications delivered for the first time ever in this project. 1. "
+     "The FCM token was registered against the wrong Firebase project and every send failed silently.", " 1."),
+])
+def test_summary_never_ends_on_an_abbreviation_or_list_number(text, bad_end):
+    s = derive_summary(text)
+    assert not s.endswith(bad_end)
+    assert len(s) <= MAX_SUMMARY_CHARS

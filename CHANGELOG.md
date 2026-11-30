@@ -32,7 +32,26 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   when the project has nothing, since infrastructure knowledge is stored under
   whichever project hit it first.
 
+- **Codex CLI and Antigravity.** `cairn setup --client codex|antigravity`
+  now installs hooks and the instructions block as well as the MCP server.
+  Codex: prompt and failed-Bash surfacing through `~/.codex/hooks.json`
+  (Codex fires `PostToolUse` for failed commands; the exit code is read from
+  `tool_response`), file-edit surfacing on `apply_patch`, instructions in
+  `~/.codex/AGENTS.md`. Antigravity: hooks in `~/.gemini/config/hooks.json`
+  (`--client antigravity` maps its camelCase payload and prints
+  `injectSteps`); a failed `run_command` is held and delivered with the next
+  `PreInvocation`, the only event that accepts context; instructions in
+  `~/.gemini/GEMINI.md`; MCP config moved to
+  `~/.gemini/config/mcp_config.json` with `cairn_query` and `cairn_store`
+  loaded eagerly.
+
 ### Changed
+- The instructions block and the MCP server instructions no longer tell
+  agents to call `cairn_welcome` and `cairn_protocol` at every session start.
+  They say when to query, what to store, and how to write a summary. The
+  server instructions fit Codex's 512-character window.
+- The same prompt is surfaced once per session (Antigravity's
+  `PreInvocation` repeats it before every model call).
 - Session digests (pre-compact and session-end LLM summaries) are opt-in:
   `{"capture": {"session_digests": true}}`. 78% of stored digests were never
   retrieved.

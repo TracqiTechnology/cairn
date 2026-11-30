@@ -251,6 +251,49 @@ def _emit_context(text, payload):
         print(text)
 
 
+# Antigravity names its shell tool run_command; the daemon's error surfacing
+# keys on Bash.
+_ANTIGRAVITY_SHELL_TOOLS = {"run_command"}
+
+
+def _from_antigravity(payload, hook_names):
+    """Map Antigravity's camelCase hook payload onto the fields the daemon
+    reads. Antigravity accepts injected context only from PreInvocation, so
+    tool-event blocks are marked for deferred delivery."""
+    out = dict(payload)
+    out["client"] = "antigravity"
+    if payload.get("conversationId"):
+        out["session_id"] = payload["conversationId"]
+    workspaces = payload.get("workspacePaths") or []
+    if workspaces:
+        out["cwd"] = out["project"] = workspaces[0]
+    if payload.get("lastUserInput"):
+        out["prompt"] = payload["lastUserInput"]
+    call = payload.get("toolCall") or {}
+    if isinstance(call, dict) and call.get("name"):
+        name = call["name"]
+        out["tool_name"] = "Bash" if name in _ANTIGRAVITY_SHELL_TOOLS else name
+        out["tool_input"] = json.dumps(call.get("args") or {})
+    if any(h != "surface_prompt" for h in hook_names):
+        out["defer"] = True
+    return out
+
+
+def _print_antigravity(result, hook_names):
+    """Antigravity reads JSON on stdout: injectSteps from PreInvocation, an
+    empty object from every other event."""
+    text = ""
+    if result:
+        if "results" in result:
+            text = "\n".join(r.get("output", "") for r in result["results"] if r.get("output"))
+        else:
+            text = result.get("output") or ""
+    if text and "surface_prompt" in hook_names:
+        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}))
+    else:
+        print("{}")
+
+
 def _parse_payload():
     """Build payload from env vars + stdin JSON."""
     payload = {
@@ -297,7 +340,13 @@ def main():
 
     t0 = time.monotonic()
     hook_names = sys.argv[1].split("+")
+    client = ""
+    if "--client" in sys.argv[2:]:
+        i = sys.argv.index("--client", 2)
+        client = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
     payload = _parse_payload()
+    if client == "antigravity":
+        payload = _from_antigravity(payload, hook_names)
     is_batch = len(hook_names) > 1
 
     # Use longer timeout for hooks with network operations (e.g., git fetch)
@@ -326,6 +375,11 @@ def main():
                     time.sleep(_CONNECT_RETRY_DELAY)
 
     elapsed_ms = (time.monotonic() - t0) * 1000
+
+    if client == "antigravity":
+        _print_antigravity(result, hook_names)
+        _log_timing("+".join(hook_names), elapsed_ms, "daemon" if result is not None else "skipped")
+        return
 
     if result is not None:
         # Daemon responded — process result

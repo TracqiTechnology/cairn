@@ -93,6 +93,15 @@ _ERROR_SURFACE_TYPES = frozenset({"error_pattern", "lesson_learned"})
 _MIN_PROMPT_WORDS = 3
 _MAX_QUERY_CHARS = 1000
 
+# Blocks computed on an event where the client cannot inject context
+# (Antigravity's PostToolUse), delivered with that session's next
+# surface_prompt call.
+_pending_context: Dict[str, str] = {}
+# session -> last prompt surfaced. Antigravity's PreInvocation can fire before
+# every model call of a turn with the same prompt.
+_last_prompt: Dict[str, str] = {}
+_MAX_SESSION_ENTRIES = 256
+
 # (session, error signature) -> monotonic time last surfaced. A retry loop on
 # the same failure must not re-inject the same fix every attempt.
 _last_error_surfaced: Dict[str, float] = {}
@@ -190,16 +199,25 @@ def _prune_debounce(now: float, debounce_s: float) -> None:
         del _last_surfaced[oldest]
 
 
+_PATCH_FILE_RE = re.compile(r"\*\*\* (?:Update|Add) File: ([^\n\"\\]+)")
+
+
 def _file_path_from_payload(payload: Dict[str, Any]) -> str:
-    """Extract the edited file path from a Claude Code tool payload."""
+    """Extract the edited file path from a tool payload: Claude Code's
+    file_path, or the first file in a Codex apply_patch."""
     ti = payload.get("tool_input")
+    raw = ti if isinstance(ti, str) else ""
     if isinstance(ti, str):
         try:
             ti = json.loads(ti)
         except Exception:
-            return ""
-    if isinstance(ti, dict):
-        return ti.get("file_path") or ti.get("path") or ""
+            ti = None
+    if isinstance(ti, dict) and (ti.get("file_path") or ti.get("path")):
+        return ti.get("file_path") or ti.get("path")
+    if payload.get("tool_name") == "apply_patch":
+        m = _PATCH_FILE_RE.search(raw or json.dumps(ti))
+        if m:
+            return m.group(1).strip()
     return ""
 
 
@@ -392,6 +410,13 @@ def _do_surface_prompt(payload: Dict[str, Any]) -> str:
     prompt = str(payload.get("prompt") or "").strip()
     if not prompt or prompt.startswith("/") or len(prompt.split()) < _MIN_PROMPT_WORDS:
         return ""
+    session = str(payload.get("session_id") or "")
+    if session:
+        if _last_prompt.get(session) == prompt:
+            return ""
+        if len(_last_prompt) >= _MAX_SESSION_ENTRIES:
+            _last_prompt.pop(next(iter(_last_prompt)))
+        _last_prompt[session] = prompt
     return _surface_query(payload, task=prompt[:_MAX_QUERY_CHARS], mode="command",
                           event_types=_PROMPT_SURFACE_TYPES)
 
@@ -406,11 +431,51 @@ def _error_signature(error: str) -> str:
     return " ".join(picked)[:400]
 
 
+_EXIT_CODE_TEXT_RE = re.compile(r"exit(?:ed with)?[ _]?code:?\s*(-?\d+)", re.IGNORECASE)
+
+
+def _failure_text(payload: Dict[str, Any]) -> str:
+    """The error text of a failed shell command, or "" if it succeeded.
+
+    Claude Code sends ``error`` on PostToolUseFailure. Codex fires
+    PostToolUse for every Bash call and reports the outcome only in
+    ``tool_response``, whose shape is undocumented: a dict or JSON string with
+    an exit code, or text containing "Exit code: N"."""
+    if payload.get("error"):
+        return str(payload["error"])
+    resp = payload.get("tool_response")
+    if resp is None:
+        resp = payload.get("tool_output")
+    if isinstance(resp, str):
+        try:
+            parsed = json.loads(resp)
+            resp = parsed if isinstance(parsed, dict) else resp
+        except Exception:
+            pass
+    if isinstance(resp, dict):
+        meta = resp.get("metadata") if isinstance(resp.get("metadata"), dict) else {}
+        code = next((c for c in (resp.get("exit_code"), resp.get("exitCode"), resp.get("returncode"),
+                                 meta.get("exit_code")) if c is not None), None)
+        try:
+            failed = code is not None and int(code) != 0
+        except (TypeError, ValueError):
+            failed = False
+        if not failed:
+            return ""
+        text = "\n".join(str(resp.get(k) or "") for k in ("stderr", "output", "stdout", "aggregated_output"))
+        return text.strip() or f"exit code {code}"
+    if isinstance(resp, str):
+        m = _EXIT_CODE_TEXT_RE.search(resp)
+        if m and int(m.group(1)) != 0:
+            return resp
+    return ""
+
+
 def _do_surface_error(payload: Dict[str, Any]) -> str:
-    """PostToolUseFailure on Bash: recall known fixes for this failure."""
+    """A failed shell command: recall known fixes for this failure."""
     if payload.get("tool_name") != "Bash" or payload.get("is_interrupt"):
         return ""
-    signature = _error_signature(str(payload.get("error") or ""))
+    signature = _error_signature(_failure_text(payload))
     if not signature:
         return ""
 
@@ -598,6 +663,16 @@ async def _dispatch(hook: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     except Exception as e:  # never propagate to the session
         logger.debug("%s failed: %s", hook, e)
         block = ""
+    session = str(payload.get("session_id") or "")
+    if payload.get("defer") and block and session:
+        # The client cannot inject on this event; hold for its next prompt call.
+        if len(_pending_context) >= _MAX_SESSION_ENTRIES:
+            _pending_context.pop(next(iter(_pending_context)))
+        _pending_context[session] = block
+        block = ""
+    if hook == "surface_prompt" and session:
+        held = _pending_context.pop(session, "")
+        block = "\n".join(part for part in (held, block) if part)
     return {"output": block or "", "exit_code": 0}
 
 
