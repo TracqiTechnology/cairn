@@ -1296,6 +1296,30 @@ def cmd_gc(args):
         print("  VACUUM: done")
 
 
+def cmd_cleanup(args):
+    """Archive automatic-capture noise and backfill summaries (dry run unless --apply)."""
+    from collections import Counter
+
+    from cairn.bridge import _get_store
+    from cairn.cleanup import apply_cleanup, plan_cleanup
+
+    db = _get_store()
+    plan = plan_cleanup(db)
+    by_rule = Counter(reason for _, reason in plan["archive"])
+    if not getattr(args, "apply", False):
+        print("Cairn cleanup (dry run; pass --apply to change the store)")
+        for reason, n in sorted(by_rule.items()):
+            print(f"  archive {n:5d}  {reason}")
+        print(f"  summary {len(plan['summaries']):5d}  memories without a summary")
+        return
+    counts = apply_cleanup(db, plan)
+    print("Cairn cleanup applied")
+    for reason, n in sorted(counts.items()):
+        label = "summary" if reason == "summaries" else "archived"
+        print(f"  {label} {n:5d}  {reason}")
+    print("  Archived memories are logged to forgetting_log with reason cleanup:<rule>.")
+
+
 def cmd_consolidate(args):
     """Run memory consolidation: deduplicate and prune old entries."""
     prune_days = getattr(args, "prune_days", 30)
@@ -3138,6 +3162,10 @@ def main():
     migrate_db_parser = subparsers.add_parser("migrate-db", help="Migrate JSON graphs to SQLite backend")
     migrate_db_parser.add_argument("--force", action="store_true", help="Overwrite existing SQLite database")
     subparsers.add_parser("reingest", help="Load store.jsonl entries into graph system")
+    cleanup_parser = subparsers.add_parser(
+        "cleanup", help="Archive automatic-capture noise and backfill memory summaries (dry run by default)")
+    cleanup_parser.add_argument("--apply", action="store_true", help="Change the store (default: report only)")
+
     consolidate_parser = subparsers.add_parser("consolidate", help="Deduplicate, prune, and optimize memory")
     consolidate_parser.add_argument(
         "--prune-days", type=int, default=30, help="Prune entries older than N days with 0 access (default: 30)"
@@ -3312,6 +3340,7 @@ def main():
         "migrate-embeddings": cmd_migrate_embeddings,
         "migrate-db": cmd_migrate_db,
         "reingest": cmd_reingest,
+        "cleanup": cmd_cleanup,
         "consolidate": cmd_consolidate,
         "rollup": cmd_rollup,
         "link": cmd_link,

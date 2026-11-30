@@ -11,6 +11,16 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
 13,400 logged queries).
 
 ### Added
+- **Memory summaries.** Every memory carries `metadata.summary`, one line of
+  at most 280 characters. `cairn_store` takes `summary` (derived from the
+  content when omitted) and `paths` (files the memory is about). Surfaced
+  blocks, query results and browse show the summary instead of a 200-character
+  cut of the body; `cairn_query(ids=[...])` returns the full text by id or id
+  prefix.
+- **`cairn cleanup`** (dry run unless `--apply`) archives automatic-capture
+  noise — LLM consolidations, connection insights, session digests, prose
+  captures — logs each to `forgetting_log` as `cleanup:<rule>`, and backfills
+  summaries. On the four-month store: 48 archived, 1,617 summaries written.
 - **Prompt surfacing.** A `UserPromptSubmit` hook (`surface_prompt`) queries
   the store with the user's prompt and injects up to the hook budget of
   decisions, lessons, constraints, preferences and error patterns. Prompts
@@ -21,6 +31,15 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
 - Both query the session's project first and fall back to the whole store
   when the project has nothing, since infrastructure knowledge is stored under
   whichever project hit it first.
+
+### Changed
+- Session digests (pre-compact and session-end LLM summaries) are opt-in:
+  `{"capture": {"session_digests": true}}`. 78% of stored digests were never
+  retrieved.
+- The Stop-hook fallback no longer stores sentences regex-matched from the
+  assistant's replies ("note that…", "going with…").
+- `cairn_store`'s description says what to store: what the repo, git history
+  and PRs can't tell a later agent.
 
 ### Fixed
 - **Surfaced memory never reached the agent.** Claude Code delivers plain

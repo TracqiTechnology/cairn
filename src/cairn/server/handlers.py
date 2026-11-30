@@ -16,6 +16,8 @@ from pathlib import Path
 from cairn.paths import cairn_home
 from typing import Any, Dict
 
+from cairn.memory_format import summary_of
+
 logger = logging.getLogger("cairn.server.handlers")
 
 # ---------------------------------------------------------------------------
@@ -241,6 +243,9 @@ def _normalize_batch_item(item: dict) -> dict:
             meta[field] = item[field]
     if item.get("tags") and not meta.get("tags"):
         meta["tags"] = item["tags"]
+    for field in ("summary", "paths"):
+        if item.get(field) and not meta.get(field):
+            meta[field] = item[field]
     meta.setdefault("event_type", "memory")
     normalized["metadata"] = meta
     return normalized
@@ -320,6 +325,12 @@ async def handle_cairn_store(arguments: dict) -> dict:
             metadata["priority"] = priority
         except (TypeError, ValueError):
             pass
+
+    # Memory format: the one-line summary agents see, and the files it is about.
+    for field in ("summary", "paths"):
+        if arguments.get(field):
+            metadata = dict(metadata or {})
+            metadata[field] = arguments[field]
 
     # Context graph fields
     derived_from = arguments.get("derived_from")
@@ -409,8 +420,37 @@ async def handle_cairn_store(arguments: dict) -> dict:
 # ============================================================================
 
 
+def _query_by_ids(ids: Any) -> dict:
+    """Full text of memories by id or unique id prefix (as printed in
+    surfaced blocks and query results)."""
+    if isinstance(ids, str):
+        ids = [ids]
+    if not isinstance(ids, list) or not ids:
+        return mcp_error("ids must be a non-empty list of memory ids")
+    from cairn.bridge import _get_store
+    db = _get_store()
+    parts = []
+    for raw in ids[:20]:
+        node, candidates = db.get_node_by_prefix(str(raw))
+        if node is None:
+            hint = f" (ambiguous: {', '.join(candidates)})" if candidates else " (not found)"
+            parts.append(f"## `{raw}`{hint}")
+            continue
+        meta = node.metadata or {}
+        head = f"## [{meta.get('event_type', 'memory')}] `{node.id}`"
+        if meta.get("project"):
+            head += f" — {meta['project']}"
+        body = [head, node.content]
+        if meta.get("paths"):
+            body.append("Paths: " + ", ".join(meta["paths"]))
+        parts.append("\n".join(body))
+    return mcp_response("\n\n".join(parts))
+
+
 async def handle_cairn_query(arguments: dict) -> dict:
     """Search memories — semantic (default), exact phrase match, timeline, or browse."""
+    if arguments.get("ids"):
+        return _query_by_ids(arguments["ids"])
     mode = arguments.get("mode", "semantic")
 
     # Timeline mode — delegate to handle_cairn_timeline
@@ -614,7 +654,7 @@ async def handle_cairn_browse(arguments: dict) -> dict:
         output = f"# {title} ({len(results)} results)\n\n"
         for i, node in enumerate(results, 1):
             etype = (node.metadata or {}).get("event_type", "memory")
-            preview = node.content[:200] + "..." if len(node.content) > 200 else node.content
+            preview = summary_of(node.content, node.metadata)
             created = node.created_at.isoformat()[:16] if node.created_at else ""
             output += f"## {i}. [{etype}] `{node.id}`\n"
             output += f"{preview}\n"
@@ -1862,7 +1902,7 @@ async def handle_cairn_flagged(arguments: dict) -> dict:
             meta = node.metadata or {}
             etype = meta.get("event_type", "memory")
             score = meta.get("feedback_score", 0)
-            preview = node.content[:200] + "..." if len(node.content) > 200 else node.content
+            preview = summary_of(node.content, meta)
             output += f"## {i}. [{etype}] `{node.id}` (score: {score})\n"
             output += f"{preview}\n"
             created = node.created_at.isoformat()[:16] if node.created_at else ""

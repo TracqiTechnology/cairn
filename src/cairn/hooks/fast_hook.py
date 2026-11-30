@@ -59,10 +59,9 @@ _BLOCKING_HOOKS = {
 }
 
 # Best-effort hooks run in fallback mode but never block the session.
-# These capture high-value content that would otherwise be silently dropped.
-_BEST_EFFORT_HOOKS = {
-    "assistant_capture",
-}
+# (assistant_capture used to: it regex-matched phrases like "note that" in
+# the assistant's last message and stored the sentence as a memory.)
+_BEST_EFFORT_HOOKS: set = set()
 
 # Retry settings for startup race (hook fires before MCP server opens socket)
 # Kept low: retries only help during the narrow window where MCP server is

@@ -405,6 +405,7 @@ def test_pre_compact_dispatch_is_nonblocking(monkeypatch):
     the LLM digest + store happens in a background executor task."""
     import threading
     done = threading.Event()
+    monkeypatch.setattr(H, "_session_digests_enabled", lambda: True)
     monkeypatch.setattr(H, "_do_compact_capture", lambda payload: done.set())
 
     async def body():
@@ -746,6 +747,7 @@ def test_session_end_stores_digest_with_session_end_tag(tmp_path, monkeypatch):
     monkeypatch.setattr(llm, "llm_complete", lambda *a, **kw: "digest text")
     monkeypatch.setattr(bridge, "_get_store", lambda: _FakeStore())
     monkeypatch.setattr(bridge, "distill_trajectory", lambda sid: None)
+    monkeypatch.setattr(H, "_session_digests_enabled", lambda: True)
 
     H._do_session_end({
         "session_id": "s9", "transcript_path": str(transcript), "project": "/p",
@@ -753,6 +755,33 @@ def test_session_end_stores_digest_with_session_end_tag(tmp_path, monkeypatch):
     assert stored["content"] == "digest text"
     assert "session-end" in stored["metadata"]["tags"]
     assert stored["session_id"] == "s9"
+
+
+def test_session_digests_are_off_by_default(tmp_path, monkeypatch):
+    """LLM digests of whole sessions record what was done, which git and the
+    PRs already hold; 78% of stored digests were never retrieved. They are
+    opt-in: {"capture": {"session_digests": true}} in config.json."""
+    monkeypatch.setenv("CAIRN_HOME", str(tmp_path))
+    assert H._session_digests_enabled() is False
+    (tmp_path / "config.json").write_text(json.dumps({"capture": {"session_digests": True}}))
+    assert H._session_digests_enabled() is True
+
+
+def test_pre_compact_and_session_end_store_no_digest_by_default(tmp_path, monkeypatch):
+    import cairn.bridge as bridge
+    monkeypatch.setenv("CAIRN_HOME", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(H, "_do_compact_capture", lambda payload, source="pre-compact": calls.append(source))
+    monkeypatch.setattr(bridge, "distill_trajectory", lambda sid: None)
+
+    async def body():
+        await H._dispatch("pre_compact_capture", {"transcript_path": "/t"})
+        if H._bg_futures:
+            await asyncio.gather(*list(H._bg_futures))
+
+    asyncio.run(body())
+    H._do_session_end({"session_id": "s1", "transcript_path": "/t"})
+    assert calls == []
 
 
 def test_dispatch_unknown_hook_still_noop():

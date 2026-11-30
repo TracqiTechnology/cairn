@@ -573,6 +573,12 @@ def _admit_packet_item(
     return True, None
 
 
+def _item_summary(item: Dict[str, Any]) -> str:
+    """The rendered line for a packet item: its stored one-line summary."""
+    from cairn.memory_format import summary_of
+    return summary_of(item.get("content") or "", item.get("metadata"))
+
+
 def _packet_snippet(text: str, max_chars: int = 210) -> str:
     snippet = " ".join((text or "").strip().split())
     if len(snippet) > max_chars:
@@ -695,7 +701,7 @@ def _render_context_packet(
         edge = ""
         if top_item.get("edge_type"):
             edge = f" ({top_item['edge_type']}, hop {top_item.get('hop', 0)})"
-        candidate = f"- `{top_item['id'][:12]}`{edge}: {_packet_snippet(top_item['content'])}"
+        candidate = f"- `{top_item['id'][:12]}`{edge}: {_item_summary(top_item)}"
         if can_add(candidate):
             lines.append(candidate)
             used_ids.add(top_item["id"])
@@ -719,7 +725,7 @@ def _render_context_packet(
             edge = ""
             if item.get("edge_type"):
                 edge = f" ({item['edge_type']}, hop {item.get('hop', 0)})"
-            candidate = f"- `{item['id'][:12]}`{edge}: {_packet_snippet(item['content'])}"
+            candidate = f"- `{item['id'][:12]}`{edge}: {_item_summary(item)}"
             if not can_add(candidate):
                 break
             lines.append(candidate)

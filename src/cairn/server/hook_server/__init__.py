@@ -163,6 +163,20 @@ def _cfg() -> Dict[str, Any]:
         return dict(_DEFAULTS)
 
 
+def _session_digests_enabled() -> bool:
+    """LLM digests of whole sessions are opt-in::
+
+        {"capture": {"session_digests": true}}
+
+    They record what a session did, which git and the PRs already hold, and
+    most were never retrieved."""
+    try:
+        data = json.loads((_cairn_home() / "config.json").read_text())
+        return bool(((data or {}).get("capture") or {}).get("session_digests", False))
+    except Exception:
+        return False
+
+
 def _prune_debounce(now: float, debounce_s: float) -> None:
     """Keep the debounce dict bounded: drop expired entries; if still over the
     cap (many files inside one window), drop the oldest."""
@@ -541,6 +555,8 @@ def _do_session_end(payload: Dict[str, Any]) -> None:
             _bridge.distill_trajectory(session_id)
         except Exception as e:
             logger.debug("session_end distill failed: %s", e)
+    if not _session_digests_enabled():
+        return
     try:
         _do_compact_capture(payload, source="session-end")
     except Exception as e:
@@ -561,6 +577,8 @@ async def _dispatch(hook: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             logger.debug("session_end dispatch failed: %s", e)
         return {"output": "", "exit_code": 0}
     if hook == "pre_compact_capture":
+        if not _session_digests_enabled():
+            return {"output": "", "exit_code": 0}
         # Fire-and-forget: compaction is blocked on this hook returning, so
         # the digest+store runs in the executor and we answer immediately.
         try:
