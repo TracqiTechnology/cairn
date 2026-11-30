@@ -188,7 +188,7 @@ produced with anything nondeterministic switched on identifies itself.
 ```bash
 pip install cairn-memory                       # PyPI name; import + CLI are `cairn`
 # or from source:
-git clone git@github.com:KalebKE/cairn.git && cd cairn && pip install -e .
+git clone git@github.com:TracqiTechnology/cairn.git && cd cairn && pip install -e .
 cairn doctor                                   # model / db / embeddings health
 claude mcp add -s user cairn -- cairn serve    # register (stdio, per-session)
 ```

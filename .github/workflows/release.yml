@@ -6,7 +6,7 @@ name: Release
 # also fire on v* and attach their .pkg/.exe to the SAME release.
 #
 # One-time PyPI setup (owner): pypi.org/manage/project/cairn-memory → Publishing →
-# add a GitHub trusted publisher: repo KalebKE/cairn, workflow release.yml, project cairn-memory,
+# add a GitHub trusted publisher: repo TracqiTechnology/cairn, workflow release.yml, project cairn-memory,
 # environment "pypi". Until that exists, the publish step will fail (nothing
 # leaks). To use an API token instead, replace the publish step with
 # `password: ${{ secrets.PYPI_API_TOKEN }}` and drop the id-token permission.

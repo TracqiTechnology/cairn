@@ -188,7 +188,7 @@ def main() -> int:
     step("Done")
     print(f"cairn {args.version} tagged + pushed. The release workflow now builds,")
     print("publishes to PyPI, and creates the GitHub release.")
-    print("  Actions: https://github.com/KalebKE/cairn/actions")
+    print("  Actions: https://github.com/TracqiTechnology/cairn/actions")
     print(f"  PyPI:    https://pypi.org/project/cairn-memory/{args.version}/ (after the workflow)")
     return 0
 
