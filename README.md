@@ -193,7 +193,7 @@ cairn doctor                                   # model / db / embeddings health
 claude mcp add -s user cairn -- cairn serve    # register (stdio, per-session)
 ```
 
-Data lives in `~/.cairn` (override with `CAIRN_HOME`). The MCP surface is 15 composite tools (`cairn_store`, `cairn_query`, `cairn_welcome`, `cairn_memory`, `cairn_maintain`, `cairn_stats`, `cairn_reflect`, …) defined in a single `ToolSpec` registry; condensed mode exposes 5 and routes the rest through `cairn_call`.
+Data lives in `~/.cairn` (override with `CAIRN_HOME`). The MCP surface is 15 composite tools (`cairn_store`, `cairn_query`, `cairn_welcome`, `cairn_memory`, `cairn_maintain`, `cairn_stats`, `cairn_reflect`, …) defined in a single `ToolSpec` registry; condensed mode exposes 6 (`cairn_store`, `cairn_query`, `cairn_welcome`, `cairn_protocol`, `cairn_tools`, `cairn_call`) and routes the rest through `cairn_call`.
 
 ## Evaluating & tuning
 

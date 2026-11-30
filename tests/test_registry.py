@@ -68,6 +68,17 @@ def test_condensed_set_is_standalone_plus_meta():
     assert set(names) == set(STANDALONE_TOOLS) | {"cairn_tools", "cairn_call"}
 
 
+def test_condensed_set_exposes_cairn_query_directly():
+    """Reading memory must be as direct as writing it.
+
+    The CLAUDE.md fragment and the pre-deploy guard tell agents to call
+    cairn_query() directly. With condensed mode on (the default) it was only
+    reachable through cairn_call, so agents stored far more than they queried.
+    """
+    names = {s["name"] for s in get_condensed_schemas(WIRED_TOOL_SCHEMAS)}
+    assert "cairn_query" in names
+
+
 # ---------------------------------------------------------------------------
 # Arg-transform aliases
 # ---------------------------------------------------------------------------
