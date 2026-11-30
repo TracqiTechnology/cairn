@@ -49,6 +49,16 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   surfaced id). `fast_hook.py` now returns context as
   `hookSpecificOutput.additionalContext`.
 - Surfaced blocks no longer contain section headers with no entries.
+- **`cairn_query` was not a direct tool in condensed mode.** Condensed mode (the
+  default) exposed only `cairn_store`, `cairn_welcome`, `cairn_protocol`,
+  `cairn_tools` and `cairn_call`, while the CLAUDE.md block written by
+  `cairn setup` told agents to call `cairn_query()`, `cairn_profile()`,
+  `cairn_reflect()`, `cairn_memory()` and `cairn_checkpoint` directly. In
+  transcripts, agents stored three times as often as they queried, and two
+  thirds of sessions that used Cairn never queried it. `cairn_query` is now
+  exposed directly, the CLAUDE.md block routes the other tools through
+  `cairn_call`, and a test checks every tool the block names against the
+  condensed set.
 - **Automatic supersession hid valid memories.** Three separate paths
   superseded any same-type neighbour at cosine 0.75-0.88 with no project
   check — bars that predate gte-modernbert, on which the median decision

@@ -521,7 +521,7 @@ def _granular(name: str, handler: Callable, *, transform: Optional[Callable] = N
 TOOLS: List[ToolSpec] = [
     # === 15 exposed action-discriminated composites (order == TOOL_SCHEMAS) ===
     _exposed("cairn_store", _h.handle_cairn_store, standalone=True),
-    _exposed("cairn_query", _h.handle_cairn_query),
+    _exposed("cairn_query", _h.handle_cairn_query, standalone=True),
     _exposed("cairn_welcome", _h.handle_cairn_welcome, standalone=True),
     _exposed("cairn_protocol", _h.handle_cairn_protocol, standalone=True),
     _exposed("cairn_checkpoint", _h.handle_cairn_checkpoint),

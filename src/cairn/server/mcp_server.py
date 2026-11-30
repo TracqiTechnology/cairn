@@ -69,7 +69,7 @@ for _plugin in _discovered_plugins:
         HANDLERS = {**HANDLERS, **_plugin.HANDLERS}
 
 # ---------------------------------------------------------------------------
-# Condensed Mode (CodeMode-inspired) — expose 2 meta-tools + 3 standalone
+# Condensed Mode (CodeMode-inspired) — expose 2 meta-tools + 4 standalone
 # instead of 60+ individual tools to save ~80% context tokens.
 # On by default. Disable with CAIRN_CONDENSED=0 if needed.
 # ---------------------------------------------------------------------------
@@ -201,6 +201,7 @@ REQUIRED at the start of EVERY conversation:
 3. Follow the protocol it returns
 
 During conversations:
+- Before non-trivial tasks: call cairn_query() to check for prior context and decisions
 - Use cairn_store() directly to save memories (decisions, lessons, preferences)
 - Use cairn_tools() to discover available tools and their parameters
 - Use cairn_call(tool='name', args={...}) to execute any other Cairn tool

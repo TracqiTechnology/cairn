@@ -9,8 +9,8 @@ contract). Existing ``from cairn.server.tool_schemas import TOOL_SCHEMAS``
 call sites keep working unchanged.
 
 Condensed Mode (CodeMode-inspired):
-  When CAIRN_CONDENSED=1, only five are exposed directly: 3 standalone
-  essentials (cairn_welcome, cairn_protocol, cairn_store) + 2 meta-tools
+  When CAIRN_CONDENSED=1, only six are exposed directly: 4 standalone
+  essentials (cairn_welcome, cairn_protocol, cairn_store, cairn_query) + 2 meta-tools
   (cairn_tools, cairn_call). Everything else is reachable via
   cairn_call(tool=..., args=...).
 """
