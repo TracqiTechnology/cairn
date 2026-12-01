@@ -165,6 +165,7 @@ class MemoryResult:
         "derived_from",
         "source_uri",
         "status",
+        "match",
     )
 
     def __init__(
@@ -201,6 +202,10 @@ class MemoryResult:
         self.derived_from = derived_from
         self.source_uri = source_uri
         self.status = status or "active"
+        # Absolute query match (raw cosine + CE logit term), set by query().
+        # Unlike ``relevance`` it is not normalized to the top result, so a
+        # caller can tell a weak best match from a strong one.
+        self.match: Optional[float] = None
 
     @property
     def content_lower(self) -> str:

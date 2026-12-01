@@ -61,6 +61,31 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   and PRs can't tell a later agent.
 
 ### Fixed
+- **Query ranking.** The top 20 fused candidates are now ordered by raw
+  cosine plus 0.01 × the cross-encoder logit (`CAIRN_CE_MODE=relevance`, the
+  new default; `hybrid` remains selectable), with feedback, priority, decay
+  and an explicit temporal range kept as a damped tie-breaker
+  (0.05 × ln of their product). The fused score's multipliers
+  (type, decay, feedback, word overlap) separated relevant from irrelevant
+  results at AUC 0.62, against 0.86 for the cosine and 0.83 for the
+  cross-encoder. Strong keyword hits, which skipped the reranker, are
+  reranked too. The cross-encoder reads the first 600 characters of each
+  memory, halving its time (median ~400 ms to ~220 ms). Splitting "X and Y"
+  queries into sub-queries is now opt-in (`decompose_queries=True`): with
+  this ordering the whole query ranks as well as the parts.
+  On the judged probe set (122 queries, unjudged results graded by the same
+  judge): MRR 0.779 → 0.937, P@5 0.420 → 0.538, nDCG@5 0.583 → 0.745. On
+  the July set (113 other queries): MRR 0.863 → 0.939, P@5 0.497 → 0.600.
+- **Prompt and error surfacing could not stay silent.** `relevance` is
+  normalized to the top result, so the hooks' 0.30 floor never rejected a weak
+  best match. Results now carry `match`, the absolute score above; prompt and
+  failed-command surfacing require `surface.match_floor` (default 0.57),
+  keep the query's order instead of re-weighting by type, skip graph chains,
+  and render best match first so the block budget cuts the weakest. Same
+  probes through the prompt hook: relevant memory shown 76% → 93%, top item
+  relevant 73% → 92%, irrelevant items 45 → 9, ~200–400 ms per prompt (was
+  ~620 ms); 21 of 24 prompts with no stored answer now inject nothing
+  (before: all 24 injected something).
 - **Surfaced memory never reached the agent.** Claude Code delivers plain
   hook stdout to the model only for `UserPromptSubmit` and `SessionStart`;
   PostToolUse stdout is shown in the transcript only. Every file-edit block

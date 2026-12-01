@@ -54,6 +54,9 @@ SOCK_PATH: Path = _cairn_home() / "hook.sock"
 _DEFAULTS: Dict[str, Any] = {
     "limit": 3,              # max memories surfaced per edit
     "relevance_floor": 0.30,  # drop anything below this score
+    # Prompt and failed-command surfacing: minimum absolute match (raw cosine
+    # + 0.01 x cross-encoder logit). Below it the hook stays silent.
+    "match_floor": 0.57,
     "preview_chars": 100,    # per-memory preview truncation
     "debounce_s": 20.0,      # same file surfaced at most once per window
     "max_block_chars": 600,  # hard cap on the whole injected block
@@ -387,6 +390,8 @@ def _surface_query(payload: Dict[str, Any], *, task: str, mode: str,
                 include_receipt=False,
                 min_seed_relevance=float(cfg["relevance_floor"]),
                 event_types=event_types,
+                min_seed_match=float(cfg.get("match_floor", _DEFAULTS["match_floor"])),
+                ranked=True,
             )
             try:
                 from cairn.telemetry import track_context_packet

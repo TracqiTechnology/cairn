@@ -200,7 +200,7 @@ Data lives in `~/.cairn` (override with `CAIRN_HOME`). The MCP surface is 15 com
 ```bash
 cairn eval-retrieval --build-probes --sample-size 30   # LLM-judged probe set (frozen, reusable)
 cairn eval-retrieval --probes <set.json>               # provider-free scored run
-cairn eval-retrieval --probes <set.json> --ab CAIRN_CE_MODE=boost|hybrid
+cairn eval-retrieval --probes <set.json> --ab CAIRN_CE_MODE=relevance|hybrid
 cairn eval-retrieval --build-probes --from-query-log   # replay real logged queries
 python benchmarks/longmemeval_cairn.py <longmemeval_s_cleaned.json>  # public LongMemEval benchmark
 ```
@@ -238,13 +238,13 @@ A free-tier key works if calls are paced: set `CAIRN_LLM_MAX_RPM` below the prov
     "aliases": {"old-name": "new-name"}
   },
   "store":   {"require": ["project", "entity_id", "tags"]},
-  "surface": {"limit": 3, "relevance_floor": 0.30, "max_block_chars": 600, "budget_ms": 800}
+  "surface": {"limit": 3, "match_floor": 0.57, "max_block_chars": 600, "budget_ms": 800}
 }
 ```
 
 - **projects**: a memory's project is a slug, one per repository. A working directory resolves to its repository (linked worktrees roll up to the main checkout) and then to the directory's lower-cased name; `paths` overrides that for a checkout whose directory name is not its slug, `aliases` folds a legacy slug into its successor.
 - **store.require**: fields every `cairn_store` must carry. A missing field is an error the agent can correct, instead of a memory no scoped query will return.
-- **surface**: budgets for the ambient hook. `budget_ms` caps how long an edit waits; a slower result is delivered with the next edit in the same session.
+- **surface**: budgets for the ambient hook. `match_floor` is the minimum match (query cosine + 0.01 × cross-encoder logit) for prompt and failed-command surfacing; below it the hook injects nothing. `budget_ms` caps how long an edit waits; a slower result is delivered with the next edit in the same session.
 
 ## Provenance
 
