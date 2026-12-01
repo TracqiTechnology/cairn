@@ -11,6 +11,13 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
 13,400 logged queries).
 
 ### Fixed
+- **The nightly link job created no edges.** `discover_connections` unpacked
+  stored vectors as 384 floats (bge-small) and skipped every other size, so
+  after the move to the 768-d embedder it scanned and linked nothing. It now
+  uses the store's `EMBEDDING_DIM`. Rows with a NULL `event_type` no longer
+  crash its cross-type pass, and the "Cross-cutting pattern" insight
+  memories it wrote are opt-in (`generate_insights=True`). On the four-month
+  store, a 30-day pass created 798 edges.
 - **Automatic supersession hid valid memories.** Three separate paths
   superseded any same-type neighbour at cosine 0.75-0.88 with no project
   check — bars that predate gte-modernbert, on which the median decision

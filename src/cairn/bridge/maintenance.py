@@ -349,6 +349,7 @@ def discover_connections(
     max_memories: int = 100,
     max_connections_per_memory: int = 3,
     dry_run: bool = False,
+    generate_insights: bool = False,
 ) -> str:
     """Actively discover and link related memories that aren't yet connected.
 
@@ -366,6 +367,9 @@ def discover_connections(
         max_memories: Maximum memories to process per run.
         max_connections_per_memory: Maximum new edges per memory.
         dry_run: If True, report what would be linked without modifying.
+        generate_insights: Also store an advisor_insight memory per type pair
+            with 3+ cross-type connections. Off by default: the insight only
+            restates edges that already exist.
 
     Returns:
         Formatted markdown report.
@@ -429,7 +433,7 @@ def discover_connections(
 
         # Find similar memories
         import struct
-        _EMBED_DIM = 384
+        from cairn.sqlite_store import EMBEDDING_DIM as _EMBED_DIM
         expected_size = _EMBED_DIM * 4  # 4 bytes per float
         if len(emb_row[0]) != expected_size:
             continue
@@ -479,10 +483,11 @@ def discover_connections(
             if event_type != sim_event_type:
                 cross_type_clusters.append({
                     "source_id": node_id,
-                    "source_type": event_type,
+                    # Older rows have NULL event_type; the pair key is sorted.
+                    "source_type": event_type or "memory",
                     "source_preview": content[:80],
                     "target_id": sim_node_id,
-                    "target_type": sim_event_type,
+                    "target_type": sim_event_type or "memory",
                     "target_preview": sim_content[:80],
                     "similarity": round(similarity, 3),
                 })
@@ -496,7 +501,7 @@ def discover_connections(
     insights_generated = 0
     insight_lines = []
 
-    if cross_type_clusters and not dry_run:
+    if cross_type_clusters and generate_insights and not dry_run:
         # Group cross-type connections by type pairs
         type_pairs: Dict[tuple, list] = {}
         for conn in cross_type_clusters:
