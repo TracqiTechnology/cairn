@@ -29,11 +29,11 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/KalebKE/cairn"
-Repository = "https://github.com/KalebKE/cairn"
-Documentation = "https://github.com/KalebKE/cairn#readme"
-Changelog = "https://github.com/KalebKE/cairn/blob/main/CHANGELOG.md"
-Issues = "https://github.com/KalebKE/cairn/issues"
+Homepage = "https://github.com/TracqiTechnology/cairn"
+Repository = "https://github.com/TracqiTechnology/cairn"
+Documentation = "https://github.com/TracqiTechnology/cairn#readme"
+Changelog = "https://github.com/TracqiTechnology/cairn/blob/main/CHANGELOG.md"
+Issues = "https://github.com/TracqiTechnology/cairn/issues"
 
 [project.optional-dependencies]
 server = ["mcp>=1.0.0", "starlette>=0.36.0", "uvicorn>=0.27.0"]
