@@ -78,7 +78,7 @@ secondary mirror; the sha256 gates every download either way. Regenerate with
 scripts/gen_model_manifest.py.
 """
 
-MODEL_REPO = "KalebKE/cairn"
+MODEL_REPO = "TracqiTechnology/cairn"
 MODEL_RELEASE_TAG = "models-v1"
 ASSET_BASE = f"https://github.com/{MODEL_REPO}/releases/download/{MODEL_RELEASE_TAG}/"
 
