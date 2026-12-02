@@ -177,7 +177,7 @@ changed, and the doctor output.
 
 ## MCP tools
 
-The server defines 15 tools. By default it runs in condensed mode and lists five: `cairn_store`, `cairn_welcome`, `cairn_protocol`, `cairn_tools`, and `cairn_call`. The rest are reached through `cairn_call`. Set `CAIRN_CONDENSED=0` (or `cairn serve --no-condensed`) to list all 15 directly.
+The server defines 15 tools. By default it runs in condensed mode and lists six: `cairn_store`, `cairn_query`, `cairn_welcome`, `cairn_protocol`, `cairn_tools`, and `cairn_call`. The rest are reached through `cairn_call`. Set `CAIRN_CONDENSED=0` (or `cairn serve --no-condensed`) to list all 15 directly.
 
 | Tool | Purpose |
 | --- | --- |
