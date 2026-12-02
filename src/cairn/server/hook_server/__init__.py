@@ -60,6 +60,12 @@ _DEFAULTS: Dict[str, Any] = {
     "preview_chars": 100,    # per-memory preview truncation
     "debounce_s": 20.0,      # same file surfaced at most once per window
     "max_block_chars": 600,  # hard cap on the whole injected block
+    # Prompt and failed-command surfacing: the best match's full text is added
+    # (once per session) when its match reaches this; summaries rarely carry
+    # the endpoint, field or command the agent needs. Top hits at >= 0.70 were
+    # relevant 96% of the time on the judged probe sets.
+    "full_text_match": 0.75,
+    "full_text_chars": 2500,  # cap on that full text
     "project_debounce_s": 600.0,  # project-knowledge briefing at most every 10 min
     "budget_ms": 800,        # max time an edit waits for surfacing (0 = no limit)
 }
@@ -103,6 +109,8 @@ _pending_context: Dict[str, str] = {}
 # session -> last prompt surfaced. Antigravity's PreInvocation can fire before
 # every model call of a turn with the same prompt.
 _last_prompt: Dict[str, str] = {}
+# session_id -> memory ids whose full text the session has already been given.
+_full_text_given: Dict[str, set] = {}
 _MAX_SESSION_ENTRIES = 256
 
 # (session, error signature) -> monotonic time last surfaced. A retry loop on
@@ -368,8 +376,13 @@ def _fit_block(lines: list, budget: int) -> str:
 
 def _surface_query(payload: Dict[str, Any], *, task: str, mode: str,
                    event_types: frozenset) -> str:
-    """One scoped packet query for the session's project, rendered under the
-    hook budget. Fail-open: any error is an empty block."""
+    """One store-wide packet query that prefers the session's project,
+    rendered under the hook budget. Fail-open: any error is an empty block.
+
+    Store-wide because a cross-repo contract or infra fact stored from another
+    repo is the knowledge this repo can't supply, and project-first scoping
+    hid it whenever the project had any note above the floor. The project is
+    still preferred, so another repo's memory wins only when clearly better."""
     cfg = _cfg()
     budget = int(cfg["max_block_chars"])
     try:
@@ -378,32 +391,56 @@ def _surface_query(payload: Dict[str, Any], *, task: str, mode: str,
         from cairn.server import context_handlers as _ctx
 
         project = resolve_project(payload.get("cwd") or payload.get("project") or "")
-        # Project first; an empty result retries across the whole store, since
-        # infra knowledge lives under whichever project hit it first.
-        for scope_project in ([project, None] if project else [None]):
-            pkt = _ctx.build_context_packet(
-                _bridge._get_store(),
-                task=task,
-                scope={"project": scope_project, "session_id": payload.get("session_id") or None},
-                mode=mode,
-                budget_tokens=max(120, budget // 4),
-                include_receipt=False,
-                min_seed_relevance=float(cfg["relevance_floor"]),
-                event_types=event_types,
-                min_seed_match=float(cfg.get("match_floor", _DEFAULTS["match_floor"])),
-                ranked=True,
-            )
-            try:
-                from cairn.telemetry import track_context_packet
-                track_context_packet(pkt.get("metrics"), surface="hook")
-            except Exception:
-                pass
-            if pkt.get("memories_used"):
-                return _fit_block(pkt["packet_markdown"].splitlines(), budget)
-        return ""
+        pkt = _ctx.build_context_packet(
+            _bridge._get_store(),
+            task=task,
+            scope={"project": project or None, "session_id": payload.get("session_id") or None},
+            prefer_project=True,
+            mode=mode,
+            budget_tokens=max(120, budget // 4),
+            include_receipt=False,
+            min_seed_relevance=float(cfg["relevance_floor"]),
+            event_types=event_types,
+            min_seed_match=float(cfg.get("match_floor", _DEFAULTS["match_floor"])),
+            ranked=True,
+        )
+        try:
+            from cairn.telemetry import track_context_packet
+            track_context_packet(pkt.get("metrics"), surface="hook")
+        except Exception:
+            pass
+        if not pkt.get("memories_used"):
+            return ""
+        block = _fit_block(pkt["packet_markdown"].splitlines(), budget)
+        return block + _best_match_full_text(pkt, payload, cfg)
     except Exception as e:
         logger.debug("surface %s query failed: %s", mode, e)
         return ""
+
+
+def _best_match_full_text(pkt: Dict[str, Any], payload: Dict[str, Any], cfg: Dict[str, Any]) -> str:
+    """The full text of the packet's best match, when its match is strong and
+    this session hasn't been given it yet. Empty otherwise."""
+    top = next((r for r in pkt.get("candidate_receipts") or [] if r.get("render_rank") == 1), None)
+    threshold = float(cfg.get("full_text_match", _DEFAULTS["full_text_match"]))
+    if not top or top.get("match") is None or top["match"] < threshold:
+        return ""
+    session = str(payload.get("session_id") or "")
+    given = _full_text_given.get(session, set())
+    if top["id"] in given:
+        return ""
+    import cairn.bridge as _bridge
+    node = _bridge._get_store().get_node(top["id"])
+    content = (getattr(node, "content", "") or "").strip()
+    if not content:
+        return ""
+    if session:
+        if session not in _full_text_given and len(_full_text_given) >= _MAX_SESSION_ENTRIES:
+            _full_text_given.pop(next(iter(_full_text_given)))
+        _full_text_given.setdefault(session, set()).add(top["id"])
+    cap = int(cfg.get("full_text_chars", _DEFAULTS["full_text_chars"]))
+    text = content if len(content) <= cap else content[:cap].rstrip() + " [...]"
+    return f"\n\nFull text of `{top['id'][:12]}` (best match):\n{text}"
 
 
 def _do_surface_prompt(payload: Dict[str, Any]) -> str:

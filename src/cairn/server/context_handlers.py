@@ -776,6 +776,7 @@ def _packet_candidate_receipt(
         "event_type": item.get("event_type") or "memory",
         "section": _PACKET_SECTION_BY_TYPE.get(item.get("event_type"), "Relevant Context"),
         "score": item.get("score", 0),
+        "match": item.get("match"),
         "source": item.get("source") or "",
         "seed_id": item.get("seed_id"),
         "edge_type": item.get("edge_type"),
@@ -804,6 +805,7 @@ def build_context_packet(
     exclude_ids: Optional[set] = None,
     min_seed_match: float = 0.0,
     ranked: bool = False,
+    prefer_project: bool = False,
 ) -> Dict[str, Any]:
     """Build a task-aware context packet from retrieval seeds plus graph chains.
 
@@ -819,7 +821,12 @@ def build_context_packet(
     failed command): seeds whose absolute match (``MemoryResult.match``) is
     below the floor are dropped, so a query with no good answer surfaces
     nothing; and with *ranked* the packet keeps the query's order, skips graph
-    chains and renders best match first."""
+    chains and renders best match first.
+
+    *prefer_project* searches the whole store instead of only the scope's
+    project, with the project's own memories preferred: another project's
+    memory has to be clearly the better match to outrank them. Cross-repo
+    contracts and infra facts live under the project that produced them."""
     files = files or []
     scope_flat = _flatten_scope(scope)
     # Callers hand us whatever they know — a slug, a checkout, a worktree
@@ -843,7 +850,7 @@ def build_context_packet(
         "limit": 8,
         "session_id": None,
         "project_path": scope_flat.get("project") or "",
-        "scope": "project",
+        "scope": "prefer_project" if prefer_project else "project",
         "context_file": files[0] if files else "",
         "context_tags": None,
         "entity_id": scope_flat.get("entity_id"),
@@ -1008,9 +1015,12 @@ def build_context_packet(
 
     admitted: List[Dict[str, Any]] = []
     candidate_receipts: List[Dict[str, Any]] = []
+    # With prefer_project the project ranks, it does not gate: another
+    # project's memory that won on match is admitted.
+    admit_scope = {**scope_flat, "project": None} if prefer_project else scope_flat
     ranked_candidates = sorted(candidates.values(), key=lambda x: x["score"], reverse=True)
     for rank, item in enumerate(ranked_candidates, start=1):
-        ok, reason = _admit_packet_item(item, scope=scope_flat, max_sensitivity=max_sensitivity)
+        ok, reason = _admit_packet_item(item, scope=admit_scope, max_sensitivity=max_sensitivity)
         candidate_receipts.append(_packet_candidate_receipt(
             item,
             rank=rank,

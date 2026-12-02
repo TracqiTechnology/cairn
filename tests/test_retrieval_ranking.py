@@ -152,3 +152,109 @@ def test_prompt_hook_shows_the_best_match_first(hook_store, ce_logits):
     if "log every dev api request" in block:
         assert block.index("nightly load test") < block.index("log every dev api request")
     assert len(block) <= H._DEFAULTS["max_block_chars"]
+
+
+TUNE_QUERY = "wire the tuner hub's tune requests and payments to the real server"
+# The consumer repo's own note: the shapes it guessed before the server existed.
+GUESS = ("tracqi-web Tuner Hub foundation: proposed server shapes in tuner-hub.ts "
+         "(integer cents, a QUOTED state); sample data until an endpoint exists.")
+# The server's contract, stored from the server's repo.
+CONTRACT = ("Force-Server tune requests contract: POST /tune-requests, tuner side "
+            "/tuner/requests; money is priceMinor/paidMinor/amountDue; no QUOTED status.")
+
+
+def test_prompt_hook_surfaces_a_better_match_from_another_project(hook_store, ce_logits):
+    """Before: the prompt hook searched the session's project first and only
+    looked store-wide when that found nothing, so a weaker same-project note
+    hid the cross-repo contract the task needed."""
+    def put(content, cos, axis, project):
+        return hook_store.store(content=content, metadata={"event_type": "decision", "project": project},
+                                embedding=_unit(cos, axis), skip_inference=True)
+    put(GUESS, 0.66, 1, "tracqi-web")
+    put(CONTRACT, 0.85, 2, "force-server")
+    ce_logits[GUESS[:20]] = -2.0
+    ce_logits[CONTRACT[:20]] = 1.0
+
+    from cairn.server import hook_server as H
+    H._last_prompt.clear()
+    block = H._do_surface_prompt({"prompt": TUNE_QUERY, "session_id": "s-xproj",
+                                  "cwd": "/Users/k/Projects/tracqi-web"})
+    assert "priceMinor" in block
+    if "integer cents" in block:
+        assert block.index("priceMinor") < block.index("integer cents")
+
+
+def test_prompt_hook_prefers_the_sessions_project_on_a_near_tie(hook_store, ce_logits):
+    """Store-wide search must not let another repo's note displace this
+    repo's own when the two match about equally well."""
+    def put(content, cos, axis, project):
+        return hook_store.store(content=content, metadata={"event_type": "decision", "project": project},
+                                embedding=_unit(cos, axis), skip_inference=True)
+    own = ("tracqi-web tune requests: the hub reads requests through useTuneRequests "
+           "and renders the thread in RequestThread.")
+    other = ("billfold-web requests: the inbox reads requests through useInbox "
+             "and renders the thread in InboxThread.")
+    put(own, 0.74, 1, "tracqi-web")
+    put(other, 0.76, 2, "billfold-web")
+    ce_logits[own[:20]] = 0.0
+    ce_logits[other[:20]] = 0.0
+
+    from cairn.server import hook_server as H
+    H._last_prompt.clear()
+    block = H._do_surface_prompt({"prompt": TUNE_QUERY, "session_id": "s-tie",
+                                  "cwd": "/Users/k/Projects/tracqi-web"})
+    assert "useTuneRequests" in block
+    if "useInbox" in block:
+        assert block.index("useTuneRequests") < block.index("useInbox")
+
+
+LONG_CONTRACT = (
+    "Force-Server tune requests contract, stored from the server repo. "
+    "The details below are what a client needs and sit past the one-line summary.\n"
+    "Owner POST /tune-requests {vehicleUuid,tunerUid,kind}; tuner GET /tuner/requests?status=. "
+    "Money is minor units: priceMinor, depositMinor, paidMinor, amountDue, paymentStatus. "
+    "There is no QUOTED status.")
+
+
+def _put(db, content, cos, axis, project="tracqi-web", event_type="decision"):
+    return db.store(content=content, metadata={"event_type": event_type, "project": project},
+                    embedding=_unit(cos, axis), skip_inference=True)
+
+
+def _prompt_in(text, session, cwd="/Users/k/Projects/tracqi-web"):
+    from cairn.server import hook_server as H
+    return H._do_surface_prompt({"prompt": text, "session_id": session, "cwd": cwd})
+
+
+def test_prompt_hook_gives_the_full_text_of_a_strong_match(hook_store, ce_logits):
+    """Before: the hook injected one-line summaries only. The facts a task
+    needs (endpoints, field names) sit past the summary, and agents rarely
+    fetch a memory by id, so a strong match surfaced without its substance."""
+    from cairn.server import hook_server as H
+    H._last_prompt.clear(); H._full_text_given.clear()
+    _put(hook_store, LONG_CONTRACT, 0.85, 2, project="force-server")
+    ce_logits[LONG_CONTRACT[:20]] = 1.0
+    block = _prompt_in(TUNE_QUERY, "s-full")
+    assert "paidMinor" in block
+    assert "There is no QUOTED status." in block
+
+
+def test_full_text_is_given_once_per_session(hook_store, ce_logits):
+    from cairn.server import hook_server as H
+    H._last_prompt.clear(); H._full_text_given.clear()
+    _put(hook_store, LONG_CONTRACT, 0.85, 2, project="force-server")
+    ce_logits[LONG_CONTRACT[:20]] = 1.0
+    assert "paidMinor" in _prompt_in(TUNE_QUERY, "s-once")
+    again = _prompt_in(TUNE_QUERY + " now the owner side", "s-once")
+    assert "paidMinor" not in again
+    assert "paidMinor" in _prompt_in(TUNE_QUERY, "s-other")
+
+
+def test_a_middling_match_stays_a_summary(hook_store, ce_logits):
+    from cairn.server import hook_server as H
+    H._last_prompt.clear(); H._full_text_given.clear()
+    _put(hook_store, LONG_CONTRACT, 0.64, 2, project="force-server")
+    ce_logits[LONG_CONTRACT[:20]] = 0.0
+    block = _prompt_in(TUNE_QUERY, "s-mid")
+    assert "Force-Server tune requests contract" in block
+    assert "paidMinor" not in block

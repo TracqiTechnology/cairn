@@ -49,6 +49,12 @@ _CE_CANDIDATES = 20
 # is worth +0.028 of cosine and a 60-day-old memory -0.06. Event-type weight
 # is left out; it is already a filter and adding it measured no better.
 _RELEVANCE_PRIOR_WEIGHT = 0.05
+# scope="prefer_project": search the whole store, but a memory from another
+# project enters the relevance prior at this factor (0.05 * ln 0.5 = -0.035),
+# so it outranks this project's notes only when it is clearly the better match.
+_OTHER_PROJECT_PRIOR = 0.5
+# ...and this many of the cross-encoder's candidates are held for the project.
+_PROJECT_RESERVED_CANDIDATES = 10
 _CE_PASSAGE_CHARS = 600
 
 # Adaptive retry: when confidence < threshold, retry with relaxed params
@@ -1155,9 +1161,23 @@ class QueryMixin:
             try:
                 from cairn.reranker import cross_encoder_score
 
-                top_ids_for_rerank = sorted(
-                    node_scores, key=node_scores.get, reverse=True
-                )[:_RERANK_CANDIDATES]
+                ranked_ids = sorted(node_scores, key=node_scores.get, reverse=True)
+                top_ids_for_rerank = ranked_ids[:_RERANK_CANDIDATES]
+                if ctx.scope == "prefer_project" and ctx.project_path:
+                    # Store-wide, other projects' notes can crowd the
+                    # project's own answer out of the pool the cross-encoder
+                    # sees. Reserve slots for the project's best candidates,
+                    # and keep everything left out of the pool below it.
+                    own = [n for n in ranked_ids
+                           if all_results[n].metadata.get("project", "") in ("", ctx.project_path)]
+                    reserved = own[:_PROJECT_RESERVED_CANDIDATES]
+                    rest = [n for n in ranked_ids if n not in set(reserved)]
+                    top_ids_for_rerank = (reserved + rest)[:_RERANK_CANDIDATES]
+                    pool = set(top_ids_for_rerank)
+                    floor = min(node_scores[n] for n in top_ids_for_rerank)
+                    for n in ranked_ids:
+                        if n not in pool and node_scores[n] >= floor:
+                            node_scores[n] = floor * 0.999
                 passages = [all_results[nid].content[:_CE_PASSAGE_CHARS] for nid in top_ids_for_rerank]
                 # P2: Include temporal metadata for date-aware reranking
                 temporal_meta = []
@@ -1220,6 +1240,10 @@ class QueryMixin:
                                 ctx.match_cos[nid] = cos[nid]
                             prior = (self._prior_factor(all_results[nid])
                                      * ctx.temporal_factor.get(nid, 1.0))
+                            if ctx.scope == "prefer_project" and ctx.project_path:
+                                node_project = all_results[nid].metadata.get("project", "")
+                                if node_project and node_project != ctx.project_path:
+                                    prior *= _OTHER_PROJECT_PRIOR
                             rel[nid] = (cos.get(nid, 0.0) + _RELEVANCE_CE_WEIGHT * float(ce_scores[i])
                                         + _RELEVANCE_PRIOR_WEIGHT * math.log(max(prior, 1e-6)))
                         existing = sorted(

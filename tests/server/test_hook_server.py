@@ -215,7 +215,8 @@ def test_pass2_debounced_per_project(monkeypatch):
 
 def test_surface_prompt_queries_the_prompt_text(monkeypatch):
     """The user's prompt is the best description of what the agent is about
-    to need; it is the query, scoped to the session's project."""
+    to need; it is the query, run once across the whole store with the
+    session's project preferred."""
     monkeypatch.setattr(H, "_cfg", lambda: _base_cfg())
     captured = []
 
@@ -231,6 +232,7 @@ def test_surface_prompt_queries_the_prompt_text(monkeypatch):
     kw = captured[0]
     assert prompt in kw["task"]
     assert kw["scope"]["project"] == "tracqi-web"
+    assert kw["prefer_project"] is True
     assert kw["min_seed_relevance"] == pytest.approx(0.30)
     assert "session_summary" not in kw["event_types"]
     assert "task_completion" not in kw["event_types"]
@@ -273,6 +275,7 @@ def test_surface_error_matches_failed_bash_against_error_knowledge(monkeypatch):
     assert kw["event_types"] == H._ERROR_SURFACE_TYPES
     assert "Cannot find module 'express'" in kw["task"]
     assert kw["scope"]["project"] == "tracqi-web"
+    assert kw["prefer_project"] is True
     assert "npm ci" in block
 
     # The same failure again in the same session is not re-surfaced.
@@ -280,24 +283,23 @@ def test_surface_error_matches_failed_bash_against_error_knowledge(monkeypatch):
     assert len(captured) == 1
 
 
-def test_surface_prompt_falls_back_to_whole_store_when_project_has_nothing(monkeypatch):
-    """Infra knowledge (device pools, CI, release trains) is stored under
-    whichever project hit it first, and some repos resolve to a different slug
-    than their memories carry (OBD2 -> "obd2", memories -> "obd2-android").
-    An empty project-scoped result retries across the whole store."""
+def test_surface_prompt_searches_the_whole_store_once(monkeypatch):
+    """Infra knowledge (device pools, CI, release trains) and cross-repo
+    contracts are stored under whichever project hit them first, and some
+    repos resolve to a different slug than their memories carry (OBD2 ->
+    "obd2", memories -> "obd2-android"). One store-wide query, ranked by
+    match, finds them whether or not the session's project has notes."""
     monkeypatch.setattr(H, "_cfg", lambda: _base_cfg())
     scopes = []
 
     def fake_builder(db, **kw):
-        scopes.append(kw["scope"]["project"])
-        if kw["scope"]["project"]:
-            return _fake_packet()
+        scopes.append((kw["scope"]["project"], kw["prefer_project"]))
         return _fake_packet("[MEMORY_CONTEXT] p\n- `r1` roboranch leaks leases on failed cleanup", ["r1-full"])
 
     _patch_builder(monkeypatch, fake_builder)
     block = H._do_surface_prompt({"prompt": "connected tests leak emulator leases",
                                   "cwd": "/Users/k/Projects/tracqi-web"})
-    assert scopes == ["tracqi-web", None]
+    assert scopes == [("tracqi-web", True)]
     assert "roboranch leaks leases" in block
 
 

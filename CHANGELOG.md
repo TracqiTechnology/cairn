@@ -28,9 +28,15 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
 - **Error surfacing.** A `PostToolUseFailure` hook on Bash (`surface_error`)
   matches the failing lines of the error against error patterns and lessons.
   The same failure is surfaced once per session per 10 minutes.
-- Both query the session's project first and fall back to the whole store
-  when the project has nothing, since infrastructure knowledge is stored under
-  whichever project hit it first.
+- Both search the whole store with the session's project preferred: half of
+  the cross-encoder's candidates are held for the project, and another
+  project's memory has to be clearly the better match to rank first. A
+  cross-repo contract or infra fact is stored under the project that produced
+  it; project-first scoping hid it whenever this project had any note above
+  the floor. When the best match reaches `surface.full_text_match` (0.75) its
+  full text (up to `full_text_chars`, 2,500) follows the summaries, once per
+  session: summaries rarely carry the endpoint, field or command an agent
+  needs, and agents seldom fetch a memory by id.
 
 - **Codex CLI and Antigravity.** `cairn setup --client codex|antigravity`
   now installs hooks and the instructions block as well as the MCP server.

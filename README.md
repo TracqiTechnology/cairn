@@ -244,7 +244,7 @@ A free-tier key works if calls are paced: set `CAIRN_LLM_MAX_RPM` below the prov
 
 - **projects**: a memory's project is a slug, one per repository. A working directory resolves to its repository (linked worktrees roll up to the main checkout) and then to the directory's lower-cased name; `paths` overrides that for a checkout whose directory name is not its slug, `aliases` folds a legacy slug into its successor.
 - **store.require**: fields every `cairn_store` must carry. A missing field is an error the agent can correct, instead of a memory no scoped query will return.
-- **surface**: budgets for the ambient hook. `match_floor` is the minimum match (query cosine + 0.01 × cross-encoder logit) for prompt and failed-command surfacing; below it the hook injects nothing. `budget_ms` caps how long an edit waits; a slower result is delivered with the next edit in the same session.
+- **surface**: budgets for the ambient hook. `match_floor` is the minimum match (query cosine + 0.01 × cross-encoder logit) for prompt and failed-command surfacing; below it the hook injects nothing. When the best match reaches `full_text_match` (default 0.75) its full text, up to `full_text_chars` (2,500), is added once per session. `budget_ms` caps how long an edit waits; a slower result is delivered with the next edit in the same session.
 
 ## Provenance
 
