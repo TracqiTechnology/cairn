@@ -695,9 +695,38 @@ def _setup_cline(errors_ref: list, hooks_src: Path):
     _setup_generic_mcp_client("cline")
 
 
+def _install_client_extras(client: str, errors_ref: list, hooks_src: Path) -> None:
+    """Hooks and the instructions block for Codex and Antigravity."""
+    from cairn import clients
+
+    python_path = _resolve_python_path()
+    fast_hook = str(hooks_src / "fast_hook.py")
+    try:
+        if client == "codex":
+            path = clients.codex_hooks_path()
+            clients.install_codex_hooks(path, python_path, fast_hook)
+            print(f"  Hooks written to {path}")
+            print("  In Codex, run /hooks once and trust the Cairn hooks; Codex skips untrusted hooks.")
+        else:
+            path = clients.antigravity_config_dir() / "hooks.json"
+            clients.install_antigravity_hooks(path, python_path, fast_hook)
+            print(f"  Hooks written to {path} (group 'cairn')")
+    except (OSError, ValueError) as e:
+        errors_ref.append(e)
+        print(f"  ERROR: could not write hooks: {e}")
+    try:
+        path = clients.instructions_path(client)
+        action = clients.inject_instructions(path, (DATA_DIR / "claude-md-fragment.md").read_text())
+        print(f"  Instructions: Cairn block {action} in {path}")
+    except OSError as e:
+        print(f"  WARNING: could not update instructions: {e}")
+
+
 def _setup_codex(errors_ref: list, hooks_src: Path):
-    """OpenAI Codex CLI setup: merge MCP server into ~/.codex/config.toml."""
+    """OpenAI Codex CLI setup: MCP server in ~/.codex/config.toml, hooks in
+    ~/.codex/hooks.json, instructions in ~/.codex/AGENTS.md."""
     print("  Configuring OpenAI Codex CLI...")
+    _install_client_extras("codex", errors_ref, hooks_src)
     config_path = Path.home() / ".codex" / "config.toml"
     config_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -742,58 +771,27 @@ def _setup_codex(errors_ref: list, hooks_src: Path):
         config_path.write_text("".join(lines))
         print(f"  Wrote MCP config to {config_path}")
         print("  Restart Codex CLI to activate Cairn.")
-        print("  NOTE: Hooks (auto-capture, memory surfacing) are only available with Claude Code.")
     except OSError as e:
         errors_ref.append(e)
         print(f"  ERROR: Could not write {config_path}: {e}")
 
 
 def _setup_antigravity(errors_ref: list, hooks_src: Path):
-    """Antigravity IDE setup: write MCP config to ~/.gemini/antigravity/mcp_config.json."""
-    print("  Configuring Antigravity IDE...")
-    config_path = Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
-    config_path.parent.mkdir(parents=True, exist_ok=True)
+    """Antigravity setup: MCP server in ~/.gemini/config/mcp_config.json, hooks
+    in ~/.gemini/config/hooks.json, instructions in ~/.gemini/GEMINI.md."""
+    from cairn import clients
 
-    python_path = _resolve_python_path()
-    mcp_entry = {
-        "mcpServers": {
-            "cairn": {
-                "command": python_path,
-                "args": ["-m", "cairn.server.mcp_server"],
-            }
-        }
-    }
-
-    # Read or create config
-    if config_path.exists():
-        try:
-            config = json.loads(config_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            config = {}
-    else:
-        config = {}
-
-    if "mcpServers" not in config:
-        config["mcpServers"] = {}
-
-    if "cairn" in config.get("mcpServers", {}):
-        print(f"  cairn already configured in {config_path}")
-        return
-
-    config["mcpServers"]["cairn"] = {
-        "command": python_path,
-        "args": ["-m", "cairn.server.mcp_server"],
-    }
-
+    print("  Configuring Antigravity...")
+    config_path = clients.antigravity_config_dir() / "mcp_config.json"
     try:
-        config_path.write_text(json.dumps(config, indent=2) + "\n")
-        print(f"  Wrote MCP config to {config_path}")
-        print("  Restart Antigravity to activate Cairn.")
-        print("  NOTE: Hooks (auto-capture, memory surfacing) are only available with Claude Code.")
-    except OSError as e:
+        clients.install_antigravity_mcp(config_path, _resolve_python_path())
+        print(f"  MCP server registered in {config_path} (cairn_query, cairn_store loaded eagerly)")
+    except (OSError, ValueError) as e:
         errors_ref.append(e)
         print(f"  ERROR: Could not write {config_path}: {e}")
-
+        return
+    _install_client_extras("antigravity", errors_ref, hooks_src)
+    print("  Restart Antigravity to activate Cairn.")
 
 def _setup_venv(errors_ref: list, hooks_src: Path):
     """Venv setup: print MCP and CLI paths for manual client configuration."""
@@ -1001,6 +999,11 @@ def cmd_setup(args):
             config_display = "%APPDATA%/Claude/claude_desktop_config.json"
         files_modified.append(f"{config_display} (MCP server entry)")
         files_modified.append("~/.claude/CLAUDE.md (Cairn instruction block)")
+    elif client in ("codex", "antigravity"):
+        _CLIENT_SETUP[client](errors, hooks_src)
+        steps_done.append(f"MCP server registration ({client})")
+        steps_done.append(f"Hooks ({client})")
+        steps_done.append(f"Instructions block ({client})")
     elif client in _CLIENT_SETUP:
         _CLIENT_SETUP[client](errors, hooks_src)
         steps_done.append(f"MCP config snippet ({client})")
@@ -1294,6 +1297,30 @@ def cmd_gc(args):
         print(f"  VACUUM: {size_before/1048576:.2f} MB -> {size_after/1048576:.2f} MB")
     else:
         print("  VACUUM: done")
+
+
+def cmd_cleanup(args):
+    """Archive automatic-capture noise and backfill summaries (dry run unless --apply)."""
+    from collections import Counter
+
+    from cairn.bridge import _get_store
+    from cairn.cleanup import apply_cleanup, plan_cleanup
+
+    db = _get_store()
+    plan = plan_cleanup(db)
+    by_rule = Counter(reason for _, reason in plan["archive"])
+    if not getattr(args, "apply", False):
+        print("Cairn cleanup (dry run; pass --apply to change the store)")
+        for reason, n in sorted(by_rule.items()):
+            print(f"  archive {n:5d}  {reason}")
+        print(f"  summary {len(plan['summaries']):5d}  memories without a summary")
+        return
+    counts = apply_cleanup(db, plan)
+    print("Cairn cleanup applied")
+    for reason, n in sorted(counts.items()):
+        label = "summary" if reason == "summaries" else "archived"
+        print(f"  {label} {n:5d}  {reason}")
+    print("  Archived memories are logged to forgetting_log with reason cleanup:<rule>.")
 
 
 def cmd_consolidate(args):
@@ -3138,6 +3165,10 @@ def main():
     migrate_db_parser = subparsers.add_parser("migrate-db", help="Migrate JSON graphs to SQLite backend")
     migrate_db_parser.add_argument("--force", action="store_true", help="Overwrite existing SQLite database")
     subparsers.add_parser("reingest", help="Load store.jsonl entries into graph system")
+    cleanup_parser = subparsers.add_parser(
+        "cleanup", help="Archive automatic-capture noise and backfill memory summaries (dry run by default)")
+    cleanup_parser.add_argument("--apply", action="store_true", help="Change the store (default: report only)")
+
     consolidate_parser = subparsers.add_parser("consolidate", help="Deduplicate, prune, and optimize memory")
     consolidate_parser.add_argument(
         "--prune-days", type=int, default=30, help="Prune entries older than N days with 0 access (default: 30)"
@@ -3312,6 +3343,7 @@ def main():
         "migrate-embeddings": cmd_migrate_embeddings,
         "migrate-db": cmd_migrate_db,
         "reingest": cmd_reingest,
+        "cleanup": cmd_cleanup,
         "consolidate": cmd_consolidate,
         "rollup": cmd_rollup,
         "link": cmd_link,

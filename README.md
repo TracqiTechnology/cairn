@@ -112,7 +112,7 @@ cairn setup --dry-run   # show what would change
 cairn setup
 ```
 
-With Claude Code on the `PATH`, setup registers the MCP server at user scope, adds hooks to `~/.claude/settings.json`, and adds a Cairn block to `~/.claude/CLAUDE.md`. For other clients, pass `--client cursor`, `windsurf`, `cline`, `codex`, `claude-desktop`, or `antigravity`; those get the MCP server but no hooks.
+With Claude Code on the `PATH`, setup registers the MCP server at user scope, adds hooks to `~/.claude/settings.json`, and adds a Cairn block to `~/.claude/CLAUDE.md`. For other clients, pass `--client cursor`, `windsurf`, `cline`, `codex`, `claude-desktop`, or `antigravity`. Codex and Antigravity also get hooks (prompt, failed-command and file-edit surfacing) and the instructions block; the others get the MCP server only.
 
 The embedding model (`gte-modernbert-base`, about 570 MB) downloads on first use. Run `cairn setup --download-model` to fetch it and the reranker now.
 
@@ -169,7 +169,7 @@ changed, and the doctor output.
 
 **Forgetting.** Strength decays exponentially with a per-type half-life: session summaries fade in about two weeks, task completions in about a month, lessons over months. Access slows decay. A memory below the strength floor with no access history is superseded, and the removal is written to `forgetting_log`.
 
-**Ambient loop.** Hooks do most of the work. Reading or editing a file surfaces a short, score-filtered block of memories (truncated previews with ids; the agent fetches the full text if it wants it). Failed commands become error patterns, decisions are captured from prompts, and each session opens with a briefing and closes with a summary.
+**Ambient loop.** Hooks do most of the work. Each prompt, and each failed command, is matched against the whole store with the session's project preferred; when nothing matches well the hook stays silent, and a strong best match comes with its full text. Reading or editing a file surfaces a short, score-filtered block of one-line summaries with ids; the agent fetches the full text by id. Failed commands become error patterns, decisions are captured from prompts, and each session opens with a briefing and closes with a summary.
 
 ### Memory types
 
@@ -202,8 +202,9 @@ Installed by `cairn setup` for Claude Code:
 | Event | Hook | What it does |
 | --- | --- | --- |
 | `SessionStart` | `session_start` | Opens the session with a briefing of recent context |
-| `UserPromptSubmit` | `auto_capture` | Captures decisions and preferences from prompts |
+| `UserPromptSubmit` | `auto_capture`, `surface_prompt` | Captures decisions and preferences from prompts; surfaces memories that match the prompt |
 | `PostToolUse` (Edit, Write, NotebookEdit, Bash, Read) | `surface_memories` | Surfaces relevant memories; captures failed commands |
+| `PostToolUseFailure` (Bash) | `surface_error` | Matches the failing command's error against error patterns and lessons |
 | `PreCompact` | `pre_compact_capture` | Stores a session digest before compaction |
 | `Stop` | `assistant_capture`, `session_stop` | Captures fixes, decisions, and lessons from the assistant's reply; stores a session summary |
 | `SessionEnd` | `session_end` | Stores a final digest and distills the session into a reusable template |
@@ -219,7 +220,7 @@ Installed by `cairn setup` for Claude Code:
     "aliases": {"old-name": "new-name"}
   },
   "store":   {"require": ["project", "entity_id", "tags"]},
-  "surface": {"limit": 3, "relevance_floor": 0.30, "max_block_chars": 600, "budget_ms": 800}
+  "surface": {"limit": 3, "match_floor": 0.57, "max_block_chars": 600, "budget_ms": 800}
 }
 ```
 
@@ -228,7 +229,7 @@ Installed by `cairn setup` for Claude Code:
 | `projects.paths` | Maps a checkout to its project slug when the directory name isn't the slug. A working directory otherwise resolves to its repository (linked worktrees roll up to the main checkout), then to the directory's lower-cased name. |
 | `projects.aliases` | Folds a legacy slug into its successor. |
 | `store.require` | Fields every `cairn_store` must carry. A missing field is an error the agent can correct, instead of a memory no scoped query will return. |
-| `surface.*` | Budgets for the ambient hook. `budget_ms` caps how long an edit waits; a slower result is delivered with the session's next call. |
+| `surface.*` | Budgets for the ambient hook. `match_floor` is the minimum match (query cosine + 0.01 × cross-encoder logit) for prompt and failed-command surfacing; below it the hook injects nothing. When the best match reaches `full_text_match` (default 0.75) its full text, up to `full_text_chars` (2,500), is added once per session. `budget_ms` caps how long an edit waits; a slower result is delivered with the session's next call. |
 
 ## LLM provider (optional)
 
@@ -249,7 +250,7 @@ Probe sets can be graded by a decision model, which returns a probability per gr
 ```sh
 cairn eval-retrieval --build-probes --sample-size 30   # build a judged probe set (frozen, reusable)
 cairn eval-retrieval --probes <set.json>               # scored run, no provider needed
-cairn eval-retrieval --probes <set.json> --ab CAIRN_CE_MODE=boost|hybrid
+cairn eval-retrieval --probes <set.json> --ab CAIRN_CE_MODE=relevance|hybrid
 cairn eval-retrieval --build-probes --from-query-log   # probes from real logged queries
 cairn eval-retrieval --rejudge <set.json>              # re-grade a set with the configured judge
 ```

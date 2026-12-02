@@ -10,7 +10,95 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Fixes from an audit of a store that had run for four months (3,500 memories,
 13,400 logged queries).
 
+### Added
+- **Memory summaries.** Every memory carries `metadata.summary`, one line of
+  at most 280 characters. `cairn_store` takes `summary` (derived from the
+  content when omitted) and `paths` (files the memory is about). Surfaced
+  blocks, query results and browse show the summary instead of a 200-character
+  cut of the body; `cairn_query(ids=[...])` returns the full text by id or id
+  prefix.
+- **`cairn cleanup`** (dry run unless `--apply`) archives automatic-capture
+  noise — LLM consolidations, connection insights, session digests, prose
+  captures — logs each to `forgetting_log` as `cleanup:<rule>`, and backfills
+  summaries. On the four-month store: 48 archived, 1,617 summaries written.
+- **Prompt surfacing.** A `UserPromptSubmit` hook (`surface_prompt`) queries
+  the store with the user's prompt and injects up to the hook budget of
+  decisions, lessons, constraints, preferences and error patterns. Prompts
+  under three words and slash commands are skipped.
+- **Error surfacing.** A `PostToolUseFailure` hook on Bash (`surface_error`)
+  matches the failing lines of the error against error patterns and lessons.
+  The same failure is surfaced once per session per 10 minutes.
+- Both search the whole store with the session's project preferred: half of
+  the cross-encoder's candidates are held for the project, and another
+  project's memory has to be clearly the better match to rank first. A
+  cross-repo contract or infra fact is stored under the project that produced
+  it; project-first scoping hid it whenever this project had any note above
+  the floor. When the best match reaches `surface.full_text_match` (0.75) its
+  full text (up to `full_text_chars`, 2,500) follows the summaries, once per
+  session: summaries rarely carry the endpoint, field or command an agent
+  needs, and agents seldom fetch a memory by id.
+
+- **Codex CLI and Antigravity.** `cairn setup --client codex|antigravity`
+  now installs hooks and the instructions block as well as the MCP server.
+  Codex: prompt and failed-Bash surfacing through `~/.codex/hooks.json`
+  (Codex fires `PostToolUse` for failed commands; the exit code is read from
+  `tool_response`), file-edit surfacing on `apply_patch`, instructions in
+  `~/.codex/AGENTS.md`. Antigravity: hooks in `~/.gemini/config/hooks.json`
+  (`--client antigravity` maps its camelCase payload and prints
+  `injectSteps`); a failed `run_command` is held and delivered with the next
+  `PreInvocation`, the only event that accepts context; instructions in
+  `~/.gemini/GEMINI.md`; MCP config moved to
+  `~/.gemini/config/mcp_config.json` with `cairn_query` and `cairn_store`
+  loaded eagerly.
+
+### Changed
+- The instructions block and the MCP server instructions no longer tell
+  agents to call `cairn_welcome` and `cairn_protocol` at every session start.
+  They say when to query, what to store, and how to write a summary. The
+  server instructions fit Codex's 512-character window.
+- The same prompt is surfaced once per session (Antigravity's
+  `PreInvocation` repeats it before every model call).
+- Session digests (pre-compact and session-end LLM summaries) are opt-in:
+  `{"capture": {"session_digests": true}}`. 78% of stored digests were never
+  retrieved.
+- The Stop-hook fallback no longer stores sentences regex-matched from the
+  assistant's replies ("note that…", "going with…").
+- `cairn_store`'s description says what to store: what the repo, git history
+  and PRs can't tell a later agent.
+
 ### Fixed
+- **Query ranking.** The top 20 fused candidates are now ordered by raw
+  cosine plus 0.01 × the cross-encoder logit (`CAIRN_CE_MODE=relevance`, the
+  new default; `hybrid` remains selectable), with feedback, priority, decay
+  and an explicit temporal range kept as a damped tie-breaker
+  (0.05 × ln of their product). The fused score's multipliers
+  (type, decay, feedback, word overlap) separated relevant from irrelevant
+  results at AUC 0.62, against 0.86 for the cosine and 0.83 for the
+  cross-encoder. Strong keyword hits, which skipped the reranker, are
+  reranked too. The cross-encoder reads the first 600 characters of each
+  memory, halving its time (median ~400 ms to ~220 ms). Splitting "X and Y"
+  queries into sub-queries is now opt-in (`decompose_queries=True`): with
+  this ordering the whole query ranks as well as the parts.
+  On the judged probe set (122 queries, unjudged results graded by the same
+  judge): MRR 0.779 → 0.937, P@5 0.420 → 0.538, nDCG@5 0.583 → 0.745. On
+  the July set (113 other queries): MRR 0.863 → 0.939, P@5 0.497 → 0.600.
+- **Prompt and error surfacing could not stay silent.** `relevance` is
+  normalized to the top result, so the hooks' 0.30 floor never rejected a weak
+  best match. Results now carry `match`, the absolute score above; prompt and
+  failed-command surfacing require `surface.match_floor` (default 0.57),
+  keep the query's order instead of re-weighting by type, skip graph chains,
+  and render best match first so the block budget cuts the weakest. Same
+  probes through the prompt hook: relevant memory shown 76% → 93%, top item
+  relevant 73% → 92%, irrelevant items 45 → 9, ~200–400 ms per prompt (was
+  ~620 ms); 21 of 24 prompts with no stored answer now inject nothing
+  (before: all 24 injected something).
+- **Surfaced memory never reached the agent.** Claude Code delivers plain
+  hook stdout to the model only for `UserPromptSubmit` and `SessionStart`;
+  PostToolUse stdout is shown in the transcript only. Every file-edit block
+  was invisible to the agent (0 of 278 sessions with surfaced blocks cited a
+  surfaced id). `fast_hook.py` now returns context as
+  `hookSpecificOutput.additionalContext`.
+- Surfaced blocks no longer contain section headers with no entries.
 - **`cairn_query` was not a direct tool in condensed mode.** Condensed mode (the
   default) exposed only `cairn_store`, `cairn_welcome`, `cairn_protocol`,
   `cairn_tools` and `cairn_call`, while the CLAUDE.md block written by

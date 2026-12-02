@@ -59,10 +59,9 @@ _BLOCKING_HOOKS = {
 }
 
 # Best-effort hooks run in fallback mode but never block the session.
-# These capture high-value content that would otherwise be silently dropped.
-_BEST_EFFORT_HOOKS = {
-    "assistant_capture",
-}
+# (assistant_capture used to: it regex-matched phrases like "note that" in
+# the assistant's last message and stored the sentence as a memory.)
+_BEST_EFFORT_HOOKS: set = set()
 
 # Retry settings for startup race (hook fires before MCP server opens socket)
 # Kept low: retries only help during the narrow window where MCP server is
@@ -236,6 +235,65 @@ def _log_timing(hook_name, elapsed_ms, mode):
         pass
 
 
+# Events whose hook output Claude Code delivers to the model only as
+# hookSpecificOutput.additionalContext JSON. Plain stdout from PostToolUse and
+# PostToolUseFailure is shown in the transcript and never reaches the model.
+_CONTEXT_EVENTS = {"PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "SessionStart"}
+
+
+def _emit_context(text, payload):
+    """Print informational hook output so the model actually receives it."""
+    event = payload.get("hook_event_name")
+    if event in _CONTEXT_EVENTS:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": event, "additionalContext": text}}))
+    else:
+        print(text)
+
+
+# Antigravity names its shell tool run_command; the daemon's error surfacing
+# keys on Bash.
+_ANTIGRAVITY_SHELL_TOOLS = {"run_command"}
+
+
+def _from_antigravity(payload, hook_names):
+    """Map Antigravity's camelCase hook payload onto the fields the daemon
+    reads. Antigravity accepts injected context only from PreInvocation, so
+    tool-event blocks are marked for deferred delivery."""
+    out = dict(payload)
+    out["client"] = "antigravity"
+    if payload.get("conversationId"):
+        out["session_id"] = payload["conversationId"]
+    workspaces = payload.get("workspacePaths") or []
+    if workspaces:
+        out["cwd"] = out["project"] = workspaces[0]
+    if payload.get("lastUserInput"):
+        out["prompt"] = payload["lastUserInput"]
+    call = payload.get("toolCall") or {}
+    if isinstance(call, dict) and call.get("name"):
+        name = call["name"]
+        out["tool_name"] = "Bash" if name in _ANTIGRAVITY_SHELL_TOOLS else name
+        out["tool_input"] = json.dumps(call.get("args") or {})
+    if any(h != "surface_prompt" for h in hook_names):
+        out["defer"] = True
+    return out
+
+
+def _print_antigravity(result, hook_names):
+    """Antigravity reads JSON on stdout: injectSteps from PreInvocation, an
+    empty object from every other event."""
+    text = ""
+    if result:
+        if "results" in result:
+            text = "\n".join(r.get("output", "") for r in result["results"] if r.get("output"))
+        else:
+            text = result.get("output") or ""
+    if text and "surface_prompt" in hook_names:
+        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}))
+    else:
+        print("{}")
+
+
 def _parse_payload():
     """Build payload from env vars + stdin JSON."""
     payload = {
@@ -282,7 +340,13 @@ def main():
 
     t0 = time.monotonic()
     hook_names = sys.argv[1].split("+")
+    client = ""
+    if "--client" in sys.argv[2:]:
+        i = sys.argv.index("--client", 2)
+        client = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
     payload = _parse_payload()
+    if client == "antigravity":
+        payload = _from_antigravity(payload, hook_names)
     is_batch = len(hook_names) > 1
 
     # Use longer timeout for hooks with network operations (e.g., git fetch)
@@ -312,6 +376,11 @@ def main():
 
     elapsed_ms = (time.monotonic() - t0) * 1000
 
+    if client == "antigravity":
+        _print_antigravity(result, hook_names)
+        _log_timing("+".join(hook_names), elapsed_ms, "daemon" if result is not None else "skipped")
+        return
+
     if result is not None:
         # Daemon responded — process result
         if is_batch:
@@ -326,7 +395,10 @@ def main():
                 if r.get("exit_code") and not exit_code:
                     exit_code = r["exit_code"]
             if outputs:
-                print("\n".join(outputs))
+                if exit_code:
+                    print("\n".join(outputs))
+                else:
+                    _emit_context("\n".join(outputs), payload)
             if exit_code and blocking_outputs:
                 print("\n".join(blocking_outputs), file=sys.stderr)
             _log_timing("+".join(hook_names), elapsed_ms, "daemon")
@@ -334,9 +406,11 @@ def main():
                 sys.exit(exit_code)
         else:
             if result.get("output"):
-                print(result["output"])
                 if result.get("exit_code"):
+                    print(result["output"])
                     print(result["output"], file=sys.stderr)
+                else:
+                    _emit_context(result["output"], payload)
             _log_timing(hook_names[0], elapsed_ms, "daemon")
             exit_code = result.get("exit_code")
             if exit_code:

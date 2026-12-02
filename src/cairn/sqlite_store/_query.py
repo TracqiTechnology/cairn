@@ -37,6 +37,26 @@ _PATTERN_LEARNER_UNAVAILABLE = False
 STRONG_SIGNAL_THRESHOLD = float(os.environ.get("CAIRN_STRONG_SIGNAL_THRESHOLD", "0.85"))
 STRONG_SIGNAL_GAP = float(os.environ.get("CAIRN_STRONG_SIGNAL_GAP", "0.15"))
 
+# CAIRN_CE_MODE=relevance orders the top candidates by raw cosine plus this
+# times the cross-encoder logit (logits span ~-11..+5; cosines ~0.45..0.8).
+_RELEVANCE_CE_WEIGHT = 0.01
+# Candidates the cross-encoder rescores, and how much of each it reads. The
+# first 600 characters hold a memory's claim; reading whole memories cost
+# ~2x the time (median 218 ms vs ~400 ms) for no measured gain.
+_CE_CANDIDATES = 20
+# Feedback, priority, decay and an explicit temporal range still break near
+# ties: the order key adds this times ln(prior). At 0.05 a +5 feedback score
+# is worth +0.028 of cosine and a 60-day-old memory -0.06. Event-type weight
+# is left out; it is already a filter and adding it measured no better.
+_RELEVANCE_PRIOR_WEIGHT = 0.05
+# scope="prefer_project": search the whole store, but a memory from another
+# project enters the relevance prior at this factor (0.05 * ln 0.5 = -0.035),
+# so it outranks this project's notes only when it is clearly the better match.
+_OTHER_PROJECT_PRIOR = 0.5
+# ...and this many of the cross-encoder's candidates are held for the project.
+_PROJECT_RESERVED_CANDIDATES = 10
+_CE_PASSAGE_CHARS = 600
+
 # Adaptive retry: when confidence < threshold, retry with relaxed params
 ADAPTIVE_RETRY_THRESHOLD = float(os.environ.get("CAIRN_ADAPTIVE_RETRY_THRESHOLD", "0.3"))
 ADAPTIVE_RETRY_RELAXATION = float(os.environ.get("CAIRN_ADAPTIVE_RETRY_RELAXATION", "0.6"))
@@ -99,6 +119,11 @@ class RetrievalContext:
     temporal_ranked: List[Tuple[str, float]] = field(default_factory=list)
     entity_ranked: List[Tuple[str, float]] = field(default_factory=list)
     query_emb: Optional[List[float]] = None
+    # Absolute relevance of the reranked candidates (raw cosine, CE logit).
+    match_cos: Dict[str, float] = field(default_factory=dict)
+    match_ce: Dict[str, float] = field(default_factory=dict)
+    # Temporal-range multiplier applied to each candidate (boost phase).
+    temporal_factor: Dict[str, float] = field(default_factory=dict)
 
 
 class QueryMixin:
@@ -325,6 +350,10 @@ class QueryMixin:
             self._query_phase_filter(ctx)
             # Still run Phase 5 for agent_type filtering and contextual boosts
             self._query_phase_boost(ctx)
+            # A sharp keyword hit is not proof the other candidates are in
+            # the right order; the relevance rerank still orders them.
+            if os.environ.get("CAIRN_CE_MODE", "relevance") == "relevance":
+                self._query_phase_cross_encode(ctx)
             _result, _conf = self._query_phase_assemble(ctx)
             # Strong-signal path: skip adaptive retry (already high confidence)
             self._record_timing("read", (_time.monotonic() - _t0_agency) * 1000)
@@ -981,16 +1010,20 @@ class QueryMixin:
                     if ref_date:
                         if t_start <= ref_date <= t_end:
                             node_scores[nid] *= 1.3  # In-range boost
+                            ctx.temporal_factor[nid] = 1.3
                         elif temporal_boost_only:
                             node_scores[nid] *= 0.85  # Soft penalty for auto-inferred ranges
+                            ctx.temporal_factor[nid] = 0.85
                         else:
                             # Hard penalty only when the memory has an explicit event date;
                             # soft penalty when falling back to created_at (uncertain proxy)
                             has_explicit_date = bool(node.metadata.get("referenced_date"))
                             if has_explicit_date:
                                 node_scores[nid] *= 0.15  # Explicit date, wrong range
+                                ctx.temporal_factor[nid] = 0.15
                             else:
                                 node_scores[nid] *= 0.70  # Inferred date, uncertain
+                                ctx.temporal_factor[nid] = 0.70
                     # No date at all: leave score unchanged (neutral)
             except Exception as e:
                 logger.debug("Temporal constraint failed: %s", e)
@@ -1098,19 +1131,54 @@ class QueryMixin:
             except Exception as e:
                 logger.debug("Graph multi-hop traversal failed: %s", e)
 
+        self._query_phase_cross_encode(ctx)
+
+        # Plugin score modifiers
+        if self._score_modifiers and node_scores:
+            for nid in list(node_scores.keys()):
+                meta = all_results[nid].metadata if nid in all_results else {}
+                for modifier in self._score_modifiers:
+                    try:
+                        node_scores[nid] = modifier(nid, node_scores[nid], meta)
+                    except Exception as e:
+                        logger.debug("Plugin score modifier failed: %s", e)
+
+    def _query_phase_cross_encode(self, ctx: "RetrievalContext") -> None:
+        """Cross-encoder reranking of the top fused candidates (see CAIRN_CE_MODE)."""
+        query_text = ctx.query_text
+        all_results = ctx.all_results
+        node_scores = ctx.node_scores
         # Cross-encoder reranking (P2) — rescore top candidates.
         # 20 (not 10): the position-aware weights below give rank 11+ the
         # aggressive 0.50 tier — with only 10 candidates that tier was
         # unreachable dead code and deep results never got reranked.
-        _RERANK_CANDIDATES = 20
-        if node_scores and len(node_scores) > 1:
+        _RERANK_CANDIDATES = _CE_CANDIDATES
+        # CE application mode — call-time env read so the eval A/B can flip
+        # it per-arm (CAIRN_QUERY_EXPANSION pattern). "relevance" scores even
+        # a lone candidate: its match must mean the same as anyone else's.
+        _ce_mode = os.environ.get("CAIRN_CE_MODE", "relevance")
+        if node_scores and (len(node_scores) > 1 or _ce_mode == "relevance"):
             try:
                 from cairn.reranker import cross_encoder_score
 
-                top_ids_for_rerank = sorted(
-                    node_scores, key=node_scores.get, reverse=True
-                )[:_RERANK_CANDIDATES]
-                passages = [all_results[nid].content for nid in top_ids_for_rerank]
+                ranked_ids = sorted(node_scores, key=node_scores.get, reverse=True)
+                top_ids_for_rerank = ranked_ids[:_RERANK_CANDIDATES]
+                if ctx.scope == "prefer_project" and ctx.project_path:
+                    # Store-wide, other projects' notes can crowd the
+                    # project's own answer out of the pool the cross-encoder
+                    # sees. Reserve slots for the project's best candidates,
+                    # and keep everything left out of the pool below it.
+                    own = [n for n in ranked_ids
+                           if all_results[n].metadata.get("project", "") in ("", ctx.project_path)]
+                    reserved = own[:_PROJECT_RESERVED_CANDIDATES]
+                    rest = [n for n in ranked_ids if n not in set(reserved)]
+                    top_ids_for_rerank = (reserved + rest)[:_RERANK_CANDIDATES]
+                    pool = set(top_ids_for_rerank)
+                    floor = min(node_scores[n] for n in top_ids_for_rerank)
+                    for n in ranked_ids:
+                        if n not in pool and node_scores[n] >= floor:
+                            node_scores[n] = floor * 0.999
+                passages = [all_results[nid].content[:_CE_PASSAGE_CHARS] for nid in top_ids_for_rerank]
                 # P2: Include temporal metadata for date-aware reranking
                 temporal_meta = []
                 for nid in top_ids_for_rerank:
@@ -1132,9 +1200,6 @@ class QueryMixin:
                     else:
                         ce_norm = [0.5] * len(ce_scores)
 
-                    # CE application mode — call-time env read so the eval
-                    # A/B can flip it per-arm (CAIRN_QUERY_EXPANSION pattern).
-                    _ce_mode = os.environ.get("CAIRN_CE_MODE", "hybrid")
                     if _ce_mode == "hybrid":
                         # Resort rank-1 only: the CE's single favorite takes
                         # the top fused score (capturing resort's MRR gain);
@@ -1166,6 +1231,25 @@ class QueryMixin:
                         if _margin >= _ce_margin:
                             top_score = max(node_scores[n] for n in top_ids_for_rerank)
                             node_scores[top_ids_for_rerank[best_i]] = top_score * 1.01
+                    elif _ce_mode == "relevance":
+                        cos = self._candidate_cosines(ctx, top_ids_for_rerank)
+                        rel = {}
+                        for i, nid in enumerate(top_ids_for_rerank):
+                            ctx.match_ce[nid] = float(ce_scores[i])
+                            if nid in cos:
+                                ctx.match_cos[nid] = cos[nid]
+                            prior = (self._prior_factor(all_results[nid])
+                                     * ctx.temporal_factor.get(nid, 1.0))
+                            if ctx.scope == "prefer_project" and ctx.project_path:
+                                node_project = all_results[nid].metadata.get("project", "")
+                                if node_project and node_project != ctx.project_path:
+                                    prior *= _OTHER_PROJECT_PRIOR
+                            rel[nid] = (cos.get(nid, 0.0) + _RELEVANCE_CE_WEIGHT * float(ce_scores[i])
+                                        + _RELEVANCE_PRIOR_WEIGHT * math.log(max(prior, 1e-6)))
+                        existing = sorted(
+                            (node_scores[nid] for nid in top_ids_for_rerank), reverse=True)
+                        for slot, nid in enumerate(sorted(top_ids_for_rerank, key=rel.get, reverse=True)):
+                            node_scores[nid] = existing[slot]
                     elif _ce_mode == "resort":
                         # Full re-sort: permute the EXISTING fused scores among
                         # the reranked candidates in CE order. The score
@@ -1200,16 +1284,6 @@ class QueryMixin:
                 pass  # reranker module not available
             except Exception as e:
                 logger.debug("Cross-encoder reranking failed: %s", e)
-
-        # Plugin score modifiers
-        if self._score_modifiers and node_scores:
-            for nid in list(node_scores.keys()):
-                meta = all_results[nid].metadata if nid in all_results else {}
-                for modifier in self._score_modifiers:
-                    try:
-                        node_scores[nid] = modifier(nid, node_scores[nid], meta)
-                    except Exception as e:
-                        logger.debug("Plugin score modifier failed: %s", e)
 
     def _adaptive_retry_query(
         self,
@@ -1394,6 +1468,11 @@ class QueryMixin:
             for node in deduped:
                 raw = node_scores.get(node.id, 0.0)
                 node.relevance = round(raw / max_score, 3) if max_score > 0 else 0.0
+
+        for node in deduped:
+            cos = ctx.match_cos.get(node.id, raw_vec_sims.get(node.id))
+            if cos is not None:
+                node.match = round(cos + _RELEVANCE_CE_WEIGHT * ctx.match_ce.get(node.id, 0.0), 4)
 
         # Compute strength: composite of all scoring signals, normalized to [0, 1]
         if deduped:
@@ -1736,6 +1815,43 @@ class QueryMixin:
 
         return scores
 
+    def _candidate_cosines(self, ctx: "RetrievalContext", node_ids: List[str]) -> Dict[str, float]:
+        """Raw query cosine for each candidate. Vector-channel hits already
+        have it; text, entity and graph hits are looked up by stored vector."""
+        out = {nid: ctx.raw_vec_sims[nid] for nid in node_ids if nid in ctx.raw_vec_sims}
+        missing = [nid for nid in node_ids if nid not in out]
+        if not missing:
+            return out
+        if ctx.query_emb is None and self._vector_search_enabled:
+            # Keyword-sufficient queries skip the vector channel; the ranking
+            # still needs the query vector.
+            try:
+                from cairn.embedding import generate_embedding
+                ctx.query_emb = generate_embedding(ctx.query_text, mode="query")
+            except Exception:
+                logger.debug("query embedding for rerank failed", exc_info=True)
+        q = ctx.query_emb
+        if not q:
+            return out
+        try:
+            ph = ",".join("?" * len(missing))
+            rows = self._conn.execute(
+                f"""SELECT m.node_id, v.embedding FROM memories m
+                    JOIN memory_embeddings v ON v.memory_id = m.id
+                    WHERE m.node_id IN ({ph})""", missing).fetchall()
+        except Exception:
+            logger.debug("candidate embedding fetch failed", exc_info=True)
+            return out
+        qn = sum(x * x for x in q) ** 0.5
+        for nid, blob in rows:
+            if not blob:
+                continue
+            e = _deserialize_f32(blob)
+            en = sum(x * x for x in e) ** 0.5
+            if qn and en and len(e) == len(q):
+                out[nid] = sum(a * b for a, b in zip(q, e)) / (qn * en)
+        return out
+
     def _semantic_dedup(
         self,
         results: List["MemoryResult"],
@@ -1868,6 +1984,12 @@ class QueryMixin:
         """
         event_type = node.metadata.get("event_type", "")
         type_weight = self._TYPE_WEIGHTS.get(event_type, 1.0)
+        return type_weight * self._prior_factor(node)
+
+    def _prior_factor(self, node) -> float:
+        """What the store knows about a memory regardless of the query:
+        feedback x priority x decay (x capture confidence when enabled)."""
+        event_type = node.metadata.get("event_type", "")
         fb_factor = self._compute_fb_factor(node.metadata.get("feedback_score", 0))
         # Defensive coercion: priority is user-supplied metadata and has shown
         # up as text ("high") in the wild — a raise here would abort the whole
@@ -1890,7 +2012,7 @@ class QueryMixin:
         decay_factor = self._compute_decay_factor(
             event_type, _la, _ca, node.access_count or 0
         )
-        return type_weight * fb_factor * priority_factor * decay_factor * confidence_factor
+        return fb_factor * priority_factor * decay_factor * confidence_factor
 
     def _compute_decay_factor(self, event_type: str, last_accessed: Optional[str],
                                created_at: Optional[str],

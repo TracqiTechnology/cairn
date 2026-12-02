@@ -247,6 +247,7 @@ class TestQueryDecomposition:
     def test_decomposed_query_runs_end_to_end(self, tmp_path):
         """Compound query should return merged results from sub-queries."""
         store = _make_store(tmp_path)
+        store._decompose_queries = True
 
         # Store two memories about different topics
         store.store("Decided to use JWT for authentication with refresh tokens",
@@ -268,6 +269,7 @@ class TestQueryDecomposition:
     def test_no_infinite_recursion(self, tmp_path):
         """Decomposition guard (_in_decomposition) prevents recursive splitting."""
         store = _make_store(tmp_path)
+        store._decompose_queries = True
         store.store("Test memory", metadata={"event_type": "memory"})
 
         # This should not hang or recurse infinitely

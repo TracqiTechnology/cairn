@@ -370,7 +370,10 @@ class SQLiteStoreBase:
         tiered cap to grandfather — the cap is CAIRN_MAX_NODES for everyone."""
         return base_max
 
-    def __init__(self, db_path=None, decompose_queries: bool = True):
+    # Splitting "X and Y" into sub-queries is opt-in. Once results are ordered
+    # by cosine + cross-encoder the whole query ranks as well as the parts
+    # (judged probes: MRR 0.935 whole vs 0.903 split) at a third of the cost.
+    def __init__(self, db_path=None, decompose_queries: bool = False):
         cairn_home = Path(os.environ.get("CAIRN_HOME", str(Path.home() / ".cairn")))
         self.db_path = Path(db_path) if db_path else (cairn_home / "cairn.db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

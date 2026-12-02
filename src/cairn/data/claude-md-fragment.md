@@ -1,25 +1,18 @@
 <!-- Cairn:BEGIN — managed by cairn setup, do not edit this block -->
 ## Memory (Cairn)
 
-You have Cairn persistent memory. At session start:
-1. Call `cairn_welcome()` for context briefing
-2. Call `cairn_protocol()` for your operating instructions — it's your coordination playbook
-3. Follow the protocol it returns
+Cairn is a memory store shared by every agent session on this machine. Hooks add relevant memories to your context as `[MEMORY_CONTEXT]` blocks: notes from earlier sessions. Check them against the code before relying on them.
 
-Quick reference (protocol has full details):
-- `[MEMORY]`/`[HANDOFF]`/`[COORD]` blocks from hooks = ground truth
-- Before non-trivial tasks: `cairn_query()` for prior context
-- Before spawning subagents: `cairn_query()` first, inject results into agent prompt (subagents can't call Cairn)
-- After completing tasks: `cairn_store(content, "decision")` for key outcomes — minimum 1 store per session
-- User says "remember": `cairn_store(text, "user_preference")`
-- Context getting full: `cairn_call(tool='cairn_checkpoint', args={'task_title': ..., 'progress': ...})` to save state
-- Load user context: `cairn_call(tool='cairn_profile', args={})` after welcome/protocol
-- Before architecture decisions: `cairn_call(tool='cairn_reflect', args={'action': 'evolution', 'topic': <domain>})` to check prior thinking
-- After `cairn_store`: check `cairn_call(tool='cairn_memory', args={'action': 'similar', ...})` and link related memories to build the knowledge graph
-- Any other Cairn tool: `cairn_tools()` lists them, `cairn_call(tool='name', args={...})` runs one
-- NEVER fabricate URLs — read from files, query Cairn, or verify via web fetch
+Reading:
+- Before non-trivial work an earlier session may have touched, call `cairn_query(query=...)`. Results are one-line summaries with ids.
+- Full text of a result: `cairn_query(ids=['mem-...'])`.
+- Subagents can't reach Cairn: query first and put what matters in their prompt.
 
-If Cairn is unavailable, use basic coordination:
-- Before state changes: check `git log` and ask before deploying
-- After tasks: store decisions with `cairn_store()`
+Storing, with `cairn_store(content, event_type, summary=..., paths=[...])`:
+- Store what the repo, git history and PRs can't tell a later agent: gotchas as symptom, cause and fix (`error_pattern`, `lesson_learned`); contracts between repos or services; why a decision was made and what was rejected (`decision`); environment facts; and user preferences when the user says "remember" (`user_preference`).
+- Don't store what shipped, what you did, or anything `git log` answers.
+- `summary`: one line of at most 280 characters that stands on its own: the rule or claim, not the story. It is all a later agent sees until it asks for more.
+- `paths`: the repo-relative files the memory is about.
+
+Other Cairn tools: `cairn_tools()` lists them and `cairn_call(tool='name', args={...})` runs one.
 <!-- Cairn:END -->

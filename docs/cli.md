@@ -24,6 +24,18 @@ cairn setup --client antigravity     # configure Antigravity IDE
 | `--skip-model` | Skip embedding model download (text-only search, no semantic search) |
 | `--hooks-only` | Configure hooks and CLAUDE.md without MCP server (saves ~600 MB RAM) |
 
+What each client gets:
+
+| Client | MCP server | Hooks | Instructions block |
+|---|---|---|---|
+| `claude-code` | `~/.claude.json` | `~/.claude/settings.json`: prompt, failed Bash, file edits | `~/.claude/CLAUDE.md` |
+| `codex` | `~/.codex/config.toml` | `~/.codex/hooks.json`: prompt, failed Bash, `apply_patch` edits. Run `/hooks` in Codex once to trust them. | `~/.codex/AGENTS.md` (or `AGENTS.override.md` if you use it) |
+| `antigravity` | `~/.gemini/config/mcp_config.json` (`cairn_query`, `cairn_store` eager) | `~/.gemini/config/hooks.json`, group `cairn`: prompt (`PreInvocation`), failed `run_command` (held and delivered with the next `PreInvocation`) | `~/.gemini/GEMINI.md` |
+
+Antigravity documents hooks for the app, CLI and IDE, but users report they
+run only in the `agy` CLI. Without hooks, the MCP tools and the instructions
+block still work.
+
 ### `cairn doctor`
 
 Verify installation health: checks Python imports, embedding model, database, and optionally client-specific config.

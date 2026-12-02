@@ -182,7 +182,8 @@ def query(
         if results:
             for i, node in enumerate(results[:limit], 1):
                 ntype = (node.metadata or {}).get("event_type", "memory")
-                preview = node.content[:200] + "..." if len(node.content) > 200 else node.content
+                from cairn.memory_format import summary_of
+                preview = summary_of(node.content, node.metadata)
                 _str = getattr(node, "strength", 0.0)
                 _meta = node.metadata or {}
                 _status = _meta.get("status", "active")
