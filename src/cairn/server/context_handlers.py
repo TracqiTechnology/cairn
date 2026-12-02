@@ -482,6 +482,7 @@ def _memory_to_packet_item(
     metadata = getattr(memory, "metadata", None)
     created_at = getattr(memory, "created_at", None)
     relevance = getattr(memory, "relevance", None)
+    match = getattr(memory, "match", None)
     status = getattr(memory, "status", None)
 
     if isinstance(memory, dict):
@@ -517,6 +518,7 @@ def _memory_to_packet_item(
         "metadata": metadata,
         "created_at": created_str,
         "relevance": rel,
+        "match": match,
         "score": round(score, 4),
         "status": status,
         "sensitivity": sensitivity,
@@ -571,6 +573,12 @@ def _admit_packet_item(
         return False, "stale"
 
     return True, None
+
+
+def _item_summary(item: Dict[str, Any]) -> str:
+    """The rendered line for a packet item: its stored one-line summary."""
+    from cairn.memory_format import summary_of
+    return summary_of(item.get("content") or "", item.get("metadata"))
 
 
 def _packet_snippet(text: str, max_chars: int = 210) -> str:
@@ -660,6 +668,7 @@ def _render_context_packet(
     warnings: List[Dict[str, Any]],
     budget_tokens: int,
     include_receipt: bool,
+    ranked: bool = False,
 ) -> str:
     lines = [f"[MEMORY_CONTEXT] Context packet for {title}"]
     used_ids: set[str] = set()
@@ -678,6 +687,11 @@ def _render_context_packet(
         "Facts",
         "Relevant Context",
     ]
+    if ranked:
+        # Sections in the order of their best item, so a budget cut drops the
+        # weakest matches rather than whole types.
+        section_order = list(dict.fromkeys(
+            _PACKET_SECTION_BY_TYPE.get(item["event_type"], "Relevant Context") for item in admitted))
 
     def can_add(candidate: str) -> bool:
         projected = "\n".join(lines + [candidate])
@@ -695,7 +709,7 @@ def _render_context_packet(
         edge = ""
         if top_item.get("edge_type"):
             edge = f" ({top_item['edge_type']}, hop {top_item.get('hop', 0)})"
-        candidate = f"- `{top_item['id'][:12]}`{edge}: {_packet_snippet(top_item['content'])}"
+        candidate = f"- `{top_item['id'][:12]}`{edge}: {_item_summary(top_item)}"
         if can_add(candidate):
             lines.append(candidate)
             used_ids.add(top_item["id"])
@@ -719,7 +733,7 @@ def _render_context_packet(
             edge = ""
             if item.get("edge_type"):
                 edge = f" ({item['edge_type']}, hop {item.get('hop', 0)})"
-            candidate = f"- `{item['id'][:12]}`{edge}: {_packet_snippet(item['content'])}"
+            candidate = f"- `{item['id'][:12]}`{edge}: {_item_summary(item)}"
             if not can_add(candidate):
                 break
             lines.append(candidate)
@@ -762,6 +776,7 @@ def _packet_candidate_receipt(
         "event_type": item.get("event_type") or "memory",
         "section": _PACKET_SECTION_BY_TYPE.get(item.get("event_type"), "Relevant Context"),
         "score": item.get("score", 0),
+        "match": item.get("match"),
         "source": item.get("source") or "",
         "seed_id": item.get("seed_id"),
         "edge_type": item.get("edge_type"),
@@ -788,6 +803,9 @@ def build_context_packet(
     event_types: Optional[frozenset] = None,
     min_seed_relevance: float = 0.0,
     exclude_ids: Optional[set] = None,
+    min_seed_match: float = 0.0,
+    ranked: bool = False,
+    prefer_project: bool = False,
 ) -> Dict[str, Any]:
     """Build a task-aware context packet from retrieval seeds plus graph chains.
 
@@ -797,7 +815,18 @@ def build_context_packet(
     applies the hook's relevance floor to seeds AND suppresses the
     scope-fallback re-seed (below the floor means stay silent, not backfill),
     *exclude_ids* drops memories already surfaced by an earlier pass.
-    Defaults preserve the MCP tool behavior exactly."""
+    Defaults preserve the MCP tool behavior exactly.
+
+    *min_seed_match* and *ranked* are for query-driven surfacing (a prompt, a
+    failed command): seeds whose absolute match (``MemoryResult.match``) is
+    below the floor are dropped, so a query with no good answer surfaces
+    nothing; and with *ranked* the packet keeps the query's order, skips graph
+    chains and renders best match first.
+
+    *prefer_project* searches the whole store instead of only the scope's
+    project, with the project's own memories preferred: another project's
+    memory has to be clearly the better match to outrank them. Cross-repo
+    contracts and infra facts live under the project that produced them."""
     files = files or []
     scope_flat = _flatten_scope(scope)
     # Callers hand us whatever they know — a slug, a checkout, a worktree
@@ -821,7 +850,7 @@ def build_context_packet(
         "limit": 8,
         "session_id": None,
         "project_path": scope_flat.get("project") or "",
-        "scope": "project",
+        "scope": "prefer_project" if prefer_project else "project",
         "context_file": files[0] if files else "",
         "context_tags": None,
         "entity_id": scope_flat.get("entity_id"),
@@ -848,6 +877,11 @@ def build_context_packet(
             s for s in seeds
             if float(getattr(s, "relevance", 0.0) or 0.0) >= min_seed_relevance
         ]
+    if min_seed_match > 0:
+        # A result without a match score (no embedding backend) is judged by
+        # the relative floor alone.
+        seeds = [s for s in seeds
+                 if getattr(s, "match", None) is None or s.match >= min_seed_match]
     if not seeds and min_seed_relevance <= 0:
         seeds = _query_packet_scope_fallback(
             db,
@@ -859,14 +893,16 @@ def build_context_packet(
     chains: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
 
-    for seed in seeds[:5]:
+    for seed_rank, seed in enumerate(seeds[:5]):
         seed_id = getattr(seed, "id", None)
         if seed_id is None and isinstance(seed, dict):
             seed_id = seed.get("id") or seed.get("node_id")
         seed_item = _memory_to_packet_item(db, seed, source="seed", base_score=getattr(seed, "relevance", 1.0))
         if seed_item:
+            if ranked:
+                seed_item["score"] = float(len(seeds) - seed_rank)
             candidates[seed_item["id"]] = seed_item
-        if not seed_id:
+        if not seed_id or ranked:
             continue
         chain_nodes: List[Dict[str, Any]] = []
         try:
@@ -908,7 +944,7 @@ def build_context_packet(
         if chain_nodes:
             chains.append({"seed_id": seed_id, "nodes": chain_nodes[:5]})
 
-    for seed_id in list(candidates.keys())[:5]:
+    for seed_id in ([] if ranked else list(candidates.keys())[:5]):
         try:
             related = db.get_related_chain(
                 seed_id,
@@ -979,9 +1015,12 @@ def build_context_packet(
 
     admitted: List[Dict[str, Any]] = []
     candidate_receipts: List[Dict[str, Any]] = []
+    # With prefer_project the project ranks, it does not gate: another
+    # project's memory that won on match is admitted.
+    admit_scope = {**scope_flat, "project": None} if prefer_project else scope_flat
     ranked_candidates = sorted(candidates.values(), key=lambda x: x["score"], reverse=True)
     for rank, item in enumerate(ranked_candidates, start=1):
-        ok, reason = _admit_packet_item(item, scope=scope_flat, max_sensitivity=max_sensitivity)
+        ok, reason = _admit_packet_item(item, scope=admit_scope, max_sensitivity=max_sensitivity)
         candidate_receipts.append(_packet_candidate_receipt(
             item,
             rank=rank,
@@ -1000,6 +1039,7 @@ def build_context_packet(
         warnings=warnings,
         budget_tokens=budget_tokens,
         include_receipt=include_receipt,
+        ranked=ranked,
     )
 
     rendered_id_prefixes = set(_rendered_packet_memory_ids(packet_markdown))

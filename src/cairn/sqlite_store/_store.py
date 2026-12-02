@@ -138,6 +138,16 @@ class StoreMixin:
                 "Override with CAIRN_MAX_CONTENT_SIZE env var."
             )
         meta = dict(metadata or {})
+        # Every memory carries a one-line summary; rendering shows it and the
+        # full content is fetched by id (cairn.memory_format).
+        from cairn.memory_format import cap_summary, derive_summary, normalize_paths
+        _summary = meta.get("summary")
+        meta["summary"] = (cap_summary(_summary) if isinstance(_summary, str) and _summary.strip()
+                           else derive_summary(content))
+        if "paths" in meta:
+            meta["paths"] = normalize_paths(meta.get("paths"))
+            if not meta["paths"]:
+                meta.pop("paths")
         if sensitivity:
             meta["sensitivity"] = sensitivity
         if session_id:

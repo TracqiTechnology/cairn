@@ -69,7 +69,7 @@ for _plugin in _discovered_plugins:
         HANDLERS = {**HANDLERS, **_plugin.HANDLERS}
 
 # ---------------------------------------------------------------------------
-# Condensed Mode (CodeMode-inspired) — expose 2 meta-tools + 3 standalone
+# Condensed Mode (CodeMode-inspired) — expose 2 meta-tools + 4 standalone
 # instead of 60+ individual tools to save ~80% context tokens.
 # On by default. Disable with CAIRN_CONDENSED=0 if needed.
 # ---------------------------------------------------------------------------
@@ -192,21 +192,14 @@ These tools are your memory. Use them proactively without being asked.\
 """
 
 _MCP_INSTRUCTIONS_CONDENSED = """\
-Cairn gives you persistent memory across conversations. \
-You MUST use it automatically in every conversation.
-
-REQUIRED at the start of EVERY conversation:
-1. Call cairn_welcome() immediately for context briefing
-2. Call cairn_protocol() for your operating instructions
-3. Follow the protocol it returns
-
-During conversations:
-- Use cairn_store() directly to save memories (decisions, lessons, preferences)
-- Use cairn_tools() to discover available tools and their parameters
-- Use cairn_call(tool='name', args={...}) to execute any other Cairn tool
-- When context is getting full: cairn_call(tool='cairn_checkpoint', args={...})
-
-These tools are your memory. Use them proactively without being asked.\
+Cairn: memory shared by every agent session on this machine.
+- Before non-trivial work: cairn_query(query=...) for earlier \
+decisions and fixes. Results are one-line summaries; cairn_query(ids=[...]) \
+returns full text.
+- cairn_store(content, event_type, summary=...) what the repo and git can't \
+tell a later agent: gotchas (symptom, cause, fix), cross-repo contracts, why \
+a decision was made, user preferences. Not what shipped.
+- Other tools: cairn_tools(); run one with cairn_call(tool=..., args={...}).\
 """
 
 

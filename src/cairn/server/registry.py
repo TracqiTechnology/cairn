@@ -45,12 +45,14 @@ class ToolSpec:
 _CORE_SCHEMAS = [
     {
         "name": "cairn_store",
-        "description": "Store a memory with optional type and metadata. Use when the user says 'remember this' or for programmatic capture (decisions, lessons, errors). Defaults to type 'memory' if event_type is omitted.",
+        "description": "Store a memory. Store only what the repo, git history and PRs can't tell a later agent: gotchas (symptom, cause, fix), contracts between repos or services, why a decision was made and what was rejected, environment facts, and user preferences ('remember this'). Not what shipped or what you did. Give a one-line summary; it is what later agents see.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "content": {"type": "string", "description": "Memory content (also accepts 'text' as alias)"},
                 "text": {"type": "string", "description": "Alias for content"},
+                "summary": {"type": "string", "description": "One line, at most 280 characters, that stands alone: the claim or rule, not the story. Derived from content if omitted."},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Repo-relative files this memory is about."},
                 "event_type": {
                     "type": "string",
                     "description": "Type: memory (default), session_summary, task_completion, error_pattern, lesson_learned, decision, user_preference, constraint, advisor_insight",
@@ -97,6 +99,7 @@ _CORE_SCHEMAS = [
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Search query (exact phrase when mode='phrase', regex pattern when mode='regex'). Not required for mode='timeline' or mode='browse'."},
+                "ids": {"type": "array", "items": {"type": "string"}, "description": "Return the full text of these memories (ids or id prefixes as shown in results). Other params ignored."},
                 "mode": {
                     "type": "string",
                     "enum": ["semantic", "phrase", "regex", "timeline", "browse", "unified"],
@@ -518,7 +521,7 @@ def _granular(name: str, handler: Callable, *, transform: Optional[Callable] = N
 TOOLS: List[ToolSpec] = [
     # === 15 exposed action-discriminated composites (order == TOOL_SCHEMAS) ===
     _exposed("cairn_store", _h.handle_cairn_store, standalone=True),
-    _exposed("cairn_query", _h.handle_cairn_query),
+    _exposed("cairn_query", _h.handle_cairn_query, standalone=True),
     _exposed("cairn_welcome", _h.handle_cairn_welcome, standalone=True),
     _exposed("cairn_protocol", _h.handle_cairn_protocol, standalone=True),
     _exposed("cairn_checkpoint", _h.handle_cairn_checkpoint),
