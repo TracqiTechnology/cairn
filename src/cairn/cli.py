@@ -154,6 +154,22 @@ def _has_commercial_modules() -> bool:
     return False
 
 
+def _install_skills() -> list:
+    """Copy Cairn's skills into ~/.claude/skills (Claude Code loads them by
+    description). Returns the installed skill names."""
+    src_root = DATA_DIR / "skills"
+    dst_root = Path.home() / ".claude" / "skills"
+    installed = []
+    for skill in sorted(p for p in src_root.iterdir() if (p / "SKILL.md").exists()):
+        dst = dst_root / skill.name
+        dst.mkdir(parents=True, exist_ok=True)
+        for f in skill.iterdir():
+            if f.is_file():
+                shutil.copy2(f, dst / f.name)
+        installed.append(skill.name)
+    return installed
+
+
 def _inject_settings_hooks(hooks_src: Path):
     """Inject Cairn hook entries into ~/.claude/settings.json (idempotent).
 
@@ -539,6 +555,12 @@ def _setup_claude_code(errors_ref: list, hooks_src: Path, hooks_only: bool = Fal
     except Exception as e:
         errors_ref.append(1)
         print(f"  ERROR: Failed to configure settings.json hooks: {e}")
+
+    try:
+        for name in _install_skills():
+            print(f"  Installed skill: ~/.claude/skills/{name}")
+    except OSError as e:
+        print(f"  WARNING: could not install skills: {e}")
 
     # Inject Cairn block into CLAUDE.md
     try:
@@ -1314,13 +1336,35 @@ def cmd_cleanup(args):
         for reason, n in sorted(by_rule.items()):
             print(f"  archive {n:5d}  {reason}")
         print(f"  summary {len(plan['summaries']):5d}  memories without a summary")
+        print(f"  paths   {len(plan['paths']):5d}  memories whose text names files")
         return
     counts = apply_cleanup(db, plan)
     print("Cairn cleanup applied")
     for reason, n in sorted(counts.items()):
-        label = "summary" if reason == "summaries" else "archived"
+        label = {"summaries": "summary", "paths": "paths  "}.get(reason, "archived")
         print(f"  {label} {n:5d}  {reason}")
     print("  Archived memories are logged to forgetting_log with reason cleanup:<rule>.")
+
+
+def cmd_compile(args):
+    """Print, or with --write install, a project's rules file."""
+    from cairn.bridge import _get_store
+    from cairn.compile_rules import compile_repo
+    from cairn.project_scope import find_repo_root, resolve_project
+
+    repo = find_repo_root(os.path.abspath(args.repo)) or os.path.abspath(args.repo)
+    project = getattr(args, "project", "") or resolve_project(repo)
+    if not project:
+        print(f"  ERROR: no project slug for {repo}; pass --project")
+        sys.exit(1)
+    result = compile_repo(_get_store(), repo, project, write=bool(getattr(args, "write", False)),
+                          max_chars=getattr(args, "max_chars", None))
+    if result["action"] == "dry-run":
+        print(result["text"], end="")
+        print(f"\n({result['count']} memories; pass --write to write {result['path']} "
+              "and import it from CLAUDE.md)")
+    else:
+        print(f"  {result['path']}: {result['action']} ({result['count']} memories)")
 
 
 def cmd_consolidate(args):
@@ -2665,6 +2709,38 @@ def _doctor_check_surfacing(report) -> None:
         report.ok("Surface hook not wired (explicit-query mode)")
 
 
+def _claude_transcripts_root() -> Path:
+    return Path.home() / ".claude" / "projects"
+
+
+def _doctor_check_adoption(report, conn) -> None:
+    """Whether the memories the hooks show get used: cited, fetched by id, or
+    followed by an edit to a file they name (last 30 days)."""
+    report.section("Adoption (last 30 days)")
+    if conn is None:
+        report.warn("No database connection; adoption not measured")
+        return
+    try:
+        from cairn.adoption import measure
+        m = measure(conn, transcripts_root=_claude_transcripts_root(), days=30)
+    except Exception as e:
+        report.warn(f"Adoption not measured: {e}")
+        return
+    if not m["sessions"]:
+        report.ok("No session was shown memories")
+        return
+    if not m["surfaced"]:
+        report.ok(f"{m['sessions']} session(s) were shown memories; no transcript found to score them")
+        return
+    pct = 100.0 * m["used"] / m["surfaced"]
+    msg = (f"{m['used']} of {m['surfaced']} surfaced memories were used ({pct:.0f}%) "
+           f"across {m['sessions_with_transcript']} session(s) with a transcript")
+    if pct < 5:
+        report.warn(msg + " — the hooks are mostly showing memories that go unused")
+    else:
+        report.ok(msg)
+
+
 def _doctor_check_query_expansion(report) -> None:
     """Query expansion enabled but no LLM provider = silent no-op."""
     try:
@@ -2802,6 +2878,7 @@ def cmd_doctor(args):
     _doctor_check_hook_log(report)
     _doctor_check_hooks_config(report, client)
     _doctor_check_surfacing(report)
+    _doctor_check_adoption(report, _doctor_conn)
     _doctor_check_query_expansion(report)
     from cairn.health_checks import run_store_health
     run_store_health(_doctor_conn, report)
@@ -3166,8 +3243,16 @@ def main():
     migrate_db_parser.add_argument("--force", action="store_true", help="Overwrite existing SQLite database")
     subparsers.add_parser("reingest", help="Load store.jsonl entries into graph system")
     cleanup_parser = subparsers.add_parser(
-        "cleanup", help="Archive automatic-capture noise and backfill memory summaries (dry run by default)")
+        "cleanup", help="Archive automatic-capture noise; backfill summaries and file paths (dry run by default)")
     cleanup_parser.add_argument("--apply", action="store_true", help="Change the store (default: report only)")
+
+    compile_parser = subparsers.add_parser(
+        "compile", help="Write a project's durable memories to .claude/cairn-rules.md (dry run by default)")
+    compile_parser.add_argument("--repo", default=".", help="Repository to write into (default: current directory)")
+    compile_parser.add_argument("--project", default="", help="Project slug (default: resolved from --repo)")
+    compile_parser.add_argument("--write", action="store_true",
+                                help="Write the file and the CLAUDE.md import (default: print only)")
+    compile_parser.add_argument("--max-chars", type=int, default=None, help="Cap on the rules (default 6000)")
 
     consolidate_parser = subparsers.add_parser("consolidate", help="Deduplicate, prune, and optimize memory")
     consolidate_parser.add_argument(
@@ -3344,6 +3429,7 @@ def main():
         "migrate-db": cmd_migrate_db,
         "reingest": cmd_reingest,
         "cleanup": cmd_cleanup,
+        "compile": cmd_compile,
         "consolidate": cmd_consolidate,
         "rollup": cmd_rollup,
         "link": cmd_link,

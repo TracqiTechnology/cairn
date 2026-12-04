@@ -11,6 +11,38 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
 13,400 logged queries).
 
 ### Added
+- **File-keyed surfacing.** The first time a session reads or edits a file,
+  the memories whose `metadata.paths` name it are shown first ("About
+  <path>:"), by exact path rather than similarity, once per session. A path
+  written relative to a sub-project matches on a path boundary. A memory
+  older than the file's last commit is marked "the file has changed since".
+  Durable memories (decision, lesson, error pattern, constraint) get `paths`
+  read off their text when none are given; `cairn cleanup` backfills them
+  (304 memories on the four-month store).
+- **Plan surfacing.** `PostToolUse` on `ExitPlanMode` (`surface_plan`)
+  queries the store with the approved plan, the fullest statement of the work
+  ahead, under the prompt hook's floor and rendering.
+- **Lessons into the repo.** Once per session that edited at least five files
+  (`capture.lessons_min_edits`), a Stop hook (`lessons_prompt`) asks the agent
+  whether it learned anything a later session needs and can't get from the
+  code or git, and if so to propose at most three edits to the repo's
+  CLAUDE.md, docs or LESSONS.md for the user to approve, using the new
+  `cairn-lessons` skill (installed by `cairn setup` to `~/.claude/skills`).
+  Off with `{"capture": {"lessons_prompt": false}}`.
+- **`cairn compile`** writes a project's best durable memories (preferences,
+  constraints, gotchas, lessons, decisions; records of what shipped and
+  verbatim quotes left out) to `.claude/cairn-rules.md`, one line each with
+  its id, and imports it from the repo's CLAUDE.md through a managed block.
+  Dry run unless `--write`. A daily job regenerates the repos listed in
+  `compile.repos`; ids in `compile.exclude` are left out.
+- **Adoption in `cairn doctor`.** For the last 30 days: how many surfaced
+  memories the agent used, read from the query log and the sessions'
+  transcripts (cited or fetched by id, or an edit to a file the memory names).
+  On the four-month store: 0 of 34.
+- **Cleanup rules.** `cairn cleanup` also archives `task_completion` records
+  (`task-narrative`), background LLM agents' notes (`llm-agent`) and
+  tool-failure counters (`auto-procedural`).
+
 - **Memory summaries.** Every memory carries `metadata.summary`, one line of
   at most 280 characters. `cairn_store` takes `summary` (derived from the
   content when omitted) and `paths` (files the memory is about). Surfaced

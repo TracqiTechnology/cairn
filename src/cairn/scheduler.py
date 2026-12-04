@@ -279,6 +279,22 @@ def _job_doctor() -> None:
                 len(report.checks), report.warnings, report.errors)
 
 
+def _job_compile() -> None:
+    """Regenerate the rules file of every repo listed in ``compile.repos``
+    (checkout path -> project slug). Nothing is written to a repo that is
+    not listed; a change shows up in that repo as a diff to review."""
+    from cairn.bridge import _get_store
+    from cairn.compile_rules import compile_config, compile_repo
+    import os
+    for repo, project in (compile_config().get("repos") or {}).items():
+        path = os.path.expanduser(repo)
+        if not os.path.isdir(path):
+            logger.info("compile: %s is not a directory, skipped", repo)
+            continue
+        result = compile_repo(_get_store(), path, project, write=True)
+        logger.info("compile: %s %s (%d memories)", result["path"], result["action"], result["count"])
+
+
 @dataclass(frozen=True)
 class MaintenanceJob:
     name: str
@@ -299,6 +315,7 @@ JOBS: List[MaintenanceJob] = [
     MaintenanceJob("behavioral", "last-behavioral-analysis", 3, "_job_behavioral"),
     MaintenanceJob("eval", "last-eval", 7, "_job_eval", requires_idle=True),
     MaintenanceJob("doctor", "last-doctor", 7, "_job_doctor"),
+    MaintenanceJob("compile", "last-compile", 1, "_job_compile"),
 ]
 
 

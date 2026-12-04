@@ -13,7 +13,7 @@ import json
 from collections import Counter
 from typing import Any, Callable, Dict, List, Tuple
 
-from cairn.memory_format import derive_summary
+from cairn.memory_format import PATH_TYPES, derive_summary, extract_paths
 
 
 def _tags(meta: dict) -> List[str]:
@@ -31,8 +31,15 @@ _RULES: List[Tuple[str, Callable[[str, str, dict], bool]]] = [
         or (c.startswith("[") and "-consolidation]" in c[:40]))),
     # Whole-session digests: what was done, which git and the PRs hold.
     ("session-digest", lambda c, e, m: e == "session_summary"),
+    # Speculation by background LLM agents ("[gemini-agent:knowledge-gap-hunter] ...").
+    ("llm-agent", lambda c, e, m: "gemini-agent" in _tags(m) or c.startswith("[gemini-agent:")),
+    # Tool-failure counters ("Anti-pattern: Edit failed 6 consecutive times").
+    ("auto-procedural", lambda c, e, m: m.get("source") == "auto_procedural"),
     # Sentences regex-matched out of the assistant's replies.
     ("prose-capture", lambda c, e, m: m.get("source") == "assistant_capture_hook"),
+    # Records of what a session or pipeline did ("Coroner RCA completed for",
+    # "PR #751 shipped"). Half the four-month store; git and the PRs hold them.
+    ("task-narrative", lambda c, e, m: e == "task_completion"),
 ]
 
 
@@ -43,10 +50,16 @@ def _active_rows(db) -> list:
     ).fetchall()
 
 
+def archive_reason(content: str, event_type: str, meta: dict) -> str:
+    """The cleanup rule *content* falls under, or "" when it is knowledge."""
+    return next((r for r, match in _RULES if match(content or "", event_type or "", meta or {})), "")
+
+
 def plan_cleanup(db) -> Dict[str, Any]:
     """What ``apply_cleanup`` would change. Reads only."""
     archive: List[Tuple[str, str]] = []
     summaries: List[str] = []
+    paths: List[Tuple[str, List[str]]] = []
     for node_id, content, event_type, meta_json in _active_rows(db):
         try:
             meta = json.loads(meta_json) if meta_json else {}
@@ -57,9 +70,14 @@ def plan_cleanup(db) -> Dict[str, Any]:
         reason = next((r for r, match in _RULES if match(content, event_type, meta)), None)
         if reason:
             archive.append((node_id, reason))
-        elif not (isinstance(meta.get("summary"), str) and meta["summary"].strip()):
+            continue
+        if not (isinstance(meta.get("summary"), str) and meta["summary"].strip()):
             summaries.append(node_id)
-    return {"archive": archive, "summaries": summaries}
+        if event_type in PATH_TYPES and not meta.get("paths"):
+            found = extract_paths(content)
+            if found:
+                paths.append((node_id, found))
+    return {"archive": archive, "summaries": summaries, "paths": paths}
 
 
 def apply_cleanup(db, plan: Dict[str, Any]) -> Dict[str, int]:
@@ -91,5 +109,18 @@ def apply_cleanup(db, plan: Dict[str, Any]) -> Dict[str, int]:
             db._conn.execute("UPDATE memories SET metadata = ? WHERE node_id = ?",
                              (json.dumps(meta), node_id))
             counts["summaries"] += 1
+        counts["paths"] = 0
+        for node_id, found in plan.get("paths", []):
+            row = db._conn.execute("SELECT metadata FROM memories WHERE node_id = ?", (node_id,)).fetchone()
+            if not row:
+                continue
+            try:
+                meta = json.loads(row[0]) if row[0] else {}
+            except ValueError:
+                meta = {}
+            meta["paths"] = found
+            db._conn.execute("UPDATE memories SET metadata = ? WHERE node_id = ?",
+                             (json.dumps(meta), node_id))
+            counts["paths"] += 1
         db._commit()
     return dict(counts)

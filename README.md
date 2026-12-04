@@ -121,6 +121,8 @@ The embedding model (`gte-modernbert-base`, about 570 MB) downloads on first use
 ```sh
 cairn doctor   # models, database, MCP registration, hooks, store health
 cairn status   # memory count, store size, model status
+cairn cleanup  # archive capture noise, backfill summaries and file paths (--apply to change)
+cairn compile  # a project's durable memories as .claude/cairn-rules.md (--write to install)
 ```
 
 ### 4. Run one shared daemon (macOS, optional)
@@ -205,8 +207,9 @@ Installed by `cairn setup` for Claude Code:
 | `UserPromptSubmit` | `auto_capture`, `surface_prompt` | Captures decisions and preferences from prompts; surfaces memories that match the prompt |
 | `PostToolUse` (Edit, Write, NotebookEdit, Bash, Read) | `surface_memories` | Surfaces relevant memories; captures failed commands |
 | `PostToolUseFailure` (Bash) | `surface_error` | Matches the failing command's error against error patterns and lessons |
+| `PostToolUse` (ExitPlanMode) | `surface_plan` | Surfaces memories that match the approved plan |
 | `PreCompact` | `pre_compact_capture` | Stores a session digest before compaction |
-| `Stop` | `assistant_capture`, `session_stop` | Captures fixes, decisions, and lessons from the assistant's reply; stores a session summary |
+| `Stop` | `assistant_capture`, `session_stop`, `lessons_prompt` | Once per substantial session, asks the agent to propose edits to the repo's CLAUDE.md, docs or LESSONS.md (the `cairn-lessons` skill) |
 | `SessionEnd` | `session_end` | Stores a final digest and distills the session into a reusable template |
 
 ## Configuration
@@ -220,7 +223,9 @@ Installed by `cairn setup` for Claude Code:
     "aliases": {"old-name": "new-name"}
   },
   "store":   {"require": ["project", "entity_id", "tags"]},
-  "surface": {"limit": 3, "match_floor": 0.57, "max_block_chars": 600, "budget_ms": 800}
+  "surface": {"limit": 3, "match_floor": 0.57, "max_block_chars": 600, "budget_ms": 800},
+  "capture": {"lessons_prompt": true, "lessons_min_edits": 5},
+  "compile": {"repos": {"~/src/fleet-web": "fleet-web"}, "exclude": [], "max_chars": 6000}
 }
 ```
 
@@ -229,6 +234,8 @@ Installed by `cairn setup` for Claude Code:
 | `projects.paths` | Maps a checkout to its project slug when the directory name isn't the slug. A working directory otherwise resolves to its repository (linked worktrees roll up to the main checkout), then to the directory's lower-cased name. |
 | `projects.aliases` | Folds a legacy slug into its successor. |
 | `store.require` | Fields every `cairn_store` must carry. A missing field is an error the agent can correct, instead of a memory no scoped query will return. |
+| `capture.*` | `lessons_prompt` asks, once per session that edited at least `lessons_min_edits` files, for proposed edits to the repo's own docs. `session_digests` (off) stores LLM digests of whole sessions. |
+| `compile.*` | `repos` lists the checkouts whose `.claude/cairn-rules.md` the daily job regenerates; `exclude` holds memory ids to leave out; `max_chars` caps the file. |
 | `surface.*` | Budgets for the ambient hook. `match_floor` is the minimum match (query cosine + 0.01 × cross-encoder logit) for prompt and failed-command surfacing; below it the hook injects nothing. When the best match reaches `full_text_match` (default 0.75) its full text, up to `full_text_chars` (2,500), is added once per session. `budget_ms` caps how long an edit waits; a slower result is delivered with the session's next call. |
 
 ## LLM provider (optional)

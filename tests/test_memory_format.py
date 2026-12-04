@@ -131,3 +131,25 @@ def test_summary_never_ends_on_an_abbreviation_or_list_number(text, bad_end):
     s = derive_summary(text)
     assert not s.endswith(bad_end)
     assert len(s) <= MAX_SUMMARY_CHARS
+
+
+def test_extract_paths_reads_repo_relative_files_off_the_text():
+    from cairn.memory_format import extract_paths
+    text = ("Fixed in apps/crew_core/lib/crew/watch.ex (see watch.ex ~2202); the test is "
+            "apps/crew_core/test/crew/watch_test.exs. Docs: docs/contracts/tuner-v3.md. "
+            "Not paths: https://github.com/a/b/pull/3, ~/.cairn/config.json, /tmp/x/y.py, e.g. 1.2.3")
+    assert extract_paths(text) == ["apps/crew_core/lib/crew/watch.ex",
+                                   "apps/crew_core/test/crew/watch_test.exs",
+                                   "docs/contracts/tuner-v3.md"]
+
+
+def test_a_durable_memory_gets_paths_from_its_text_when_none_are_given(store):
+    import json
+    nid = store.store(content="Keep the Gson nullable shim in src/lib/types/tune-request.ts; the server omits nulls.",
+                      metadata={"event_type": "lesson_learned"}, skip_inference=True)
+    meta = json.loads(store._conn.execute("SELECT metadata FROM memories WHERE node_id = ?", (nid,)).fetchone()[0])
+    assert meta["paths"] == ["src/lib/types/tune-request.ts"]
+    nid = store.store(content="Shipped src/lib/api/tune-requests.ts in PR 787.",
+                      metadata={"event_type": "task_completion"}, skip_inference=True)
+    meta = json.loads(store._conn.execute("SELECT metadata FROM memories WHERE node_id = ?", (nid,)).fetchone()[0])
+    assert "paths" not in meta

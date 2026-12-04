@@ -111,6 +111,23 @@ _pending_context: Dict[str, str] = {}
 _last_prompt: Dict[str, str] = {}
 # session_id -> memory ids whose full text the session has already been given.
 _full_text_given: Dict[str, set] = {}
+# Sessions already asked for lessons (Stop hook): once per session.
+_lessons_prompted: set = set()
+_LESSONS_MIN_EDITS = 5
+_EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"})
+_LESSONS_REASON = (
+    "Before you finish: did this session establish something a later session in this repo "
+    "will need and cannot get from the code, `git log` or the PRs? That means a gotcha "
+    "(symptom, cause, fix), a contract with another repo or service, a decision and the "
+    "alternative it rejected, an environment fact, or a rule the user stated. If so, use the "
+    "cairn-lessons skill: propose at most three short edits to the repo's CLAUDE.md, docs/ or "
+    "LESSONS.md, shown as a diff, and apply only what the user approves. If not, finish "
+    "without mentioning this."
+)
+# (session, file) pairs already given that file's path-keyed memories.
+_path_surfaced: set = set()
+_MAX_PATH_SURFACED = 4096
+_PATH_SURFACE_LIMIT = 3
 _MAX_SESSION_ENTRIES = 256
 
 # (session, error signature) -> monotonic time last surfaced. A retry loop on
@@ -284,6 +301,15 @@ def _do_surface(payload: Dict[str, Any]) -> str:
     lines: list = []
     pass1_used: set = set()
 
+    # --- Pass 0: memories that name this file (exact path, once per session) ---
+    if file_project:
+        try:
+            path_lines, path_ids = _path_memories(file_path, file_project, session_id)
+            lines.extend(path_lines)
+            pass1_used |= path_ids
+        except Exception as e:
+            logger.debug("surface path pass failed: %s", e)
+
     def _emit(pkt) -> None:
         if pkt.get("memories_used"):
             lines.extend(pkt["packet_markdown"].splitlines())
@@ -316,8 +342,9 @@ def _do_surface(payload: Dict[str, Any]) -> str:
                 budget_tokens=packet_budget,
                 include_receipt=False,
                 min_seed_relevance=floor,
+                exclude_ids=pass1_used,
             )
-            pass1_used = set(pkt.get("memories_used") or [])
+            pass1_used |= set(pkt.get("memories_used") or [])
             _emit(pkt)
         except Exception as e:
             logger.debug("surface pass 1 failed: %s", e)
@@ -343,6 +370,98 @@ def _do_surface(payload: Dict[str, Any]) -> str:
             logger.debug("surface pass 2 failed: %s", e)
 
     return _fit_block(lines, budget)
+
+
+def _checkout_root(path: str) -> str:
+    """The checkout (main or linked worktree) containing *path*, or ""."""
+    d = os.path.dirname(os.path.realpath(path))
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return ""
+        d = parent
+
+
+def _path_matches(rel: str, mem_path: str) -> bool:
+    """A memory's path names *rel* when either ends with the other on a path
+    boundary: memories are written relative to whichever directory the agent
+    was in ("lib/crew/watch.ex" for "apps/crew_core/lib/crew/watch.ex")."""
+    a, b = rel.strip("/"), mem_path.strip("/").lstrip("./")
+    if not a or not b:
+        return False
+    return a == b or a.endswith("/" + b) or b.endswith("/" + a)
+
+
+def _file_changed_at(root: str, rel: str) -> str:
+    """ISO time of the file's last commit, or "" (not tracked, no git)."""
+    import subprocess
+    try:
+        out = subprocess.run(["git", "-C", root, "log", "-1", "--format=%cI", "--", rel],
+                             capture_output=True, text=True, timeout=2)
+        return out.stdout.strip()
+    except Exception:
+        return ""
+
+
+def _path_memories(file_path: str, project: str, session_id) -> tuple:
+    """Lines and ids for the memories whose ``metadata.paths`` name this file.
+    Exact, not semantic: what the store says about this file, once per
+    session, marked when the file has changed since the memory was written."""
+    from datetime import datetime
+
+    key = (str(session_id or ""), file_path)
+    if key in _path_surfaced:
+        return [], set()
+    if len(_path_surfaced) >= _MAX_PATH_SURFACED:
+        _path_surfaced.clear()
+    _path_surfaced.add(key)
+
+    root = _checkout_root(file_path)
+    rel = os.path.relpath(os.path.realpath(file_path), root) if root else os.path.basename(file_path)
+    import cairn.bridge as _bridge
+    from cairn.memory_format import summary_of
+    db = _bridge._get_store()
+    rows = db._conn.execute(
+        """SELECT node_id, content, metadata, created_at, COALESCE(project, '') FROM memories
+           WHERE (status IS NULL OR status = 'active') AND metadata LIKE ?""",
+        (f'%"paths"%{os.path.basename(rel)}%',),
+    ).fetchall()
+    hits = []
+    for node_id, content, meta_json, created_at, mem_project in rows:
+        if mem_project and mem_project != project:
+            continue
+        try:
+            meta = json.loads(meta_json) if meta_json else {}
+        except ValueError:
+            continue
+        if meta.get("superseded") or not any(_path_matches(rel, p) for p in meta.get("paths") or []):
+            continue
+        hits.append((str(created_at or ""), node_id, content or "", meta))
+    if not hits:
+        return [], set()
+    hits.sort(reverse=True)
+    hits = hits[:_PATH_SURFACE_LIMIT]
+
+    changed = _file_changed_at(root, rel) if root else ""
+    lines = [f"[MEMORY_CONTEXT] About {rel}:"]
+    for created_at, node_id, content, meta in hits:
+        line = f"- `{node_id[:12]}`: {summary_of(content, meta)}"
+        try:
+            if changed and datetime.fromisoformat(changed) > datetime.fromisoformat(created_at):
+                line += f" (written {created_at[:10]}; the file has changed since)"
+        except ValueError:
+            pass
+        lines.append(line)
+    ids = {h[1] for h in hits}
+    try:
+        db.record_surfacing(query_text=f"path:{rel}", session_id=session_id or None,
+                            project=project, surfaced_ids=sorted(ids),
+                            result_count=len(ids), top_score=1.0)
+    except Exception as e:
+        logger.debug("path surfacing accounting failed: %s", e)
+    return lines, ids
 
 
 def _fit_block(lines: list, budget: int) -> str:
@@ -441,6 +560,75 @@ def _best_match_full_text(pkt: Dict[str, Any], payload: Dict[str, Any], cfg: Dic
     cap = int(cfg.get("full_text_chars", _DEFAULTS["full_text_chars"]))
     text = content if len(content) <= cap else content[:cap].rstrip() + " [...]"
     return f"\n\nFull text of `{top['id'][:12]}` (best match):\n{text}"
+
+
+def _do_surface_plan(payload: Dict[str, Any]) -> str:
+    """PostToolUse on ExitPlanMode: the approved plan is the fullest statement
+    of the work ahead, so it is the query. Same floor and rendering as
+    prompt surfacing."""
+    raw = payload.get("tool_input") or "{}"
+    try:
+        tool_input = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    except (ValueError, TypeError):
+        tool_input = {}
+    plan = str((tool_input or {}).get("plan") or "").strip()
+    if len(plan.split()) < _MIN_PROMPT_WORDS:
+        return ""
+    return _surface_query(payload, task=plan[:_MAX_QUERY_CHARS * 2], mode="planning",
+                          event_types=_PROMPT_SURFACE_TYPES)
+
+
+def _capture_cfg() -> Dict[str, Any]:
+    """The ``capture`` section of config.json."""
+    try:
+        data = json.loads((_cairn_home() / "config.json").read_text())
+        return dict((data or {}).get("capture") or {})
+    except Exception:
+        return {}
+
+
+def _count_edits(transcript_path: str) -> int:
+    """File edits the session made, read from its transcript."""
+    n = 0
+    try:
+        with open(transcript_path, errors="replace") as f:
+            for line in f:
+                if '"tool_use"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                content = ((entry.get("message") or {}).get("content")) or []
+                if isinstance(content, list):
+                    n += sum(1 for c in content if isinstance(c, dict)
+                             and c.get("type") == "tool_use" and c.get("name") in _EDIT_TOOLS)
+    except OSError:
+        return 0
+    return n
+
+
+def _do_lessons_prompt(payload: Dict[str, Any]) -> str:
+    """Stop hook: once per session that edited at least
+    ``capture.lessons_min_edits`` files, ask the agent to propose edits to
+    the repo's own docs for anything durable it learned. Returns the Stop
+    hook's block decision as JSON, or "" to let the session stop.
+
+    The repo, not the store, is where a later agent reliably reads a rule:
+    CLAUDE.md is always loaded and docs are versioned and reviewed."""
+    cap = _capture_cfg()
+    if not cap.get("lessons_prompt", True) or payload.get("stop_hook_active"):
+        return ""
+    session = str(payload.get("session_id") or "")
+    if not session or session in _lessons_prompted:
+        return ""
+    min_edits = int(cap.get("lessons_min_edits", _LESSONS_MIN_EDITS))
+    if _count_edits(str(payload.get("transcript_path") or "")) < min_edits:
+        return ""
+    if len(_lessons_prompted) >= _MAX_SESSION_ENTRIES:
+        _lessons_prompted.pop()
+    _lessons_prompted.add(session)
+    return json.dumps({"decision": "block", "reason": _LESSONS_REASON})
 
 
 def _do_surface_prompt(payload: Dict[str, Any]) -> str:
@@ -697,6 +885,17 @@ async def _dispatch(hook: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         except Exception as e:
             logger.debug("pre_compact dispatch failed: %s", e)
         return {"output": "", "exit_code": 0}
+    if hook == "lessons_prompt":
+        # Not under the surfacing budget: a late answer would be handed to the
+        # session's next surfacing call, and this one is a Stop decision.
+        try:
+            loop = asyncio.get_running_loop()
+            from cairn.server.mcp_server import _SQLITE_EXECUTOR
+            out = await loop.run_in_executor(_SQLITE_EXECUTOR, _do_lessons_prompt, payload)
+        except Exception as e:
+            logger.debug("lessons_prompt failed: %s", e)
+            out = ""
+        return {"output": out or "", "exit_code": 0}
     worker_name = _SURFACE_WORKERS.get(hook)
     if worker_name is None:
         return {"output": "", "exit_code": 0}
@@ -723,6 +922,7 @@ _SURFACE_WORKERS = {
     "surface_memories": "_do_surface",
     "surface_prompt": "_do_surface_prompt",
     "surface_error": "_do_surface_error",
+    "surface_plan": "_do_surface_plan",
 }
 
 
