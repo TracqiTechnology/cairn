@@ -75,3 +75,29 @@ def normalize_paths(paths: Any) -> List[str]:
         if p and p not in out:
             out.append(p)
     return out
+
+
+# Event types whose paths are worth reading off the text: knowledge about a
+# file. A record of what was done names files too, but nobody needs it
+# surfaced when they open them.
+PATH_TYPES = frozenset({"decision", "lesson_learned", "error_pattern", "constraint"})
+
+_PATH_EXTS = ("kt|kts|swift|ts|tsx|js|jsx|mjs|cjs|ex|exs|py|java|go|rs|rb|md|json|yaml|yml|toml|"
+              "sql|gradle|sh|css|scss|html|xml|plist|proto|c|h|cc|cpp|m|mm")
+# Repo-relative: at least one directory, a known extension, and not part of a
+# URL, an absolute path or a home path (those are not in any repo).
+_PATH_RE = re.compile(
+    rf"(?<![\w/.~:@-])((?:[\w.@-]+/)+[\w.@-]+\.(?:{_PATH_EXTS}))(?![\w/])")
+
+
+def extract_paths(content: str, limit: int = 8) -> List[str]:
+    """Repo-relative file paths named in *content*, in order, de-duplicated."""
+    out: List[str] = []
+    for m in _PATH_RE.finditer(content or ""):
+        p = m.group(1).lstrip("./")
+        if p.startswith("..") or "//" in p or p in out:
+            continue
+        out.append(p)
+        if len(out) >= limit:
+            break
+    return out

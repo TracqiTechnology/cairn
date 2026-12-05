@@ -33,11 +33,22 @@ def seeded(store):
         "consolidation": _add(store, "[gemini-consolidation] The TracQi ecosystem is organized into a set of repos.", "lesson_learned", tags=["gemini-consolidation"]),
         "digest": _add(store, "Session digest: worked on the rollup test and merged PR 999.", "session_summary", tags=["session-end", "session-capture"]),
         "prose": _add(store, "Assistant decision: going with the simpler approach.", "decision", source="assistant_capture_hook"),
+        # A record of what a session or pipeline did; git and the PRs hold it.
+        "narrative": _add(store, "Coroner RCA completed for tqi679v4-auto (tracqi-ios #679, v4, failed at grooming).", "task_completion"),
+        "agent": _add(store, "[gemini-agent:knowledge-gap-hunter] The Diagnostic Profile Screen is under development.", "lesson_learned", tags=["gemini-agent"]),
+        "procedural": _add(store, "Anti-pattern: Edit failed 6 consecutive times.", "lesson_learned", source="auto_procedural"),
+        # A rule that names its file: paths can be read off the text.
+        "pathed": _add(store, "Never call runBlocking in TimingForegroundService; app/src/main/java/com/tracqi/TimingForegroundService.kt runs on main.", "lesson_learned"),
     }
     # A memory written before summaries existed.
     store._conn.execute(
         "UPDATE memories SET metadata = json_remove(metadata, '$.summary') WHERE node_id = ?",
         (ids["keep_lesson"],),
+    )
+    # One written before paths were read off the text.
+    store._conn.execute(
+        "UPDATE memories SET metadata = json_remove(metadata, '$.paths') WHERE node_id = ?",
+        (ids["pathed"],),
     )
     store._conn.commit()
     return store, ids
@@ -54,8 +65,12 @@ def test_plan_archives_noise_and_keeps_knowledge(seeded):
         ids["consolidation"]: "llm-consolidation",
         ids["digest"]: "session-digest",
         ids["prose"]: "prose-capture",
+        ids["narrative"]: "task-narrative",
+        ids["agent"]: "llm-agent",
+        ids["procedural"]: "auto-procedural",
     }
     assert plan["summaries"] == [ids["keep_lesson"]]
+    assert plan["paths"] == [(ids["pathed"], ["app/src/main/java/com/tracqi/TimingForegroundService.kt"])]
 
 
 def test_plan_changes_nothing(seeded):
@@ -73,7 +88,8 @@ def test_apply_archives_logs_and_backfills_summaries(seeded):
     store, ids = seeded
     counts = apply_cleanup(store, plan_cleanup(store))
     assert counts == {"connection-insight": 1, "llm-consolidation": 1, "session-digest": 1,
-                      "prose-capture": 1, "summaries": 1}
+                      "prose-capture": 1, "task-narrative": 1, "llm-agent": 1, "auto-procedural": 1,
+                      "summaries": 1, "paths": 1}
 
     status = dict(store._conn.execute("SELECT node_id, COALESCE(status, 'active') FROM memories").fetchall())
     assert status[ids["keep_decision"]] == "active"
@@ -86,13 +102,16 @@ def test_apply_archives_logs_and_backfills_summaries(seeded):
     meta = json.loads(store._conn.execute(
         "SELECT metadata FROM memories WHERE node_id = ?", (ids["keep_lesson"],)).fetchone()[0])
     assert meta["summary"].startswith("H2 test DBs need a random suffix")
+    meta = json.loads(store._conn.execute(
+        "SELECT metadata FROM memories WHERE node_id = ?", (ids["pathed"],)).fetchone()[0])
+    assert meta["paths"] == ["app/src/main/java/com/tracqi/TimingForegroundService.kt"]
 
     # Archived memories no longer come back from a query.
     hits = {r.id for r in store.query("cross-cutting connections discovered", limit=10)}
     assert ids["insight"] not in hits
 
     # Idempotent.
-    assert apply_cleanup(store, plan_cleanup(store)) == {"summaries": 0}
+    assert apply_cleanup(store, plan_cleanup(store)) == {"summaries": 0, "paths": 0}
 
 
 @pytest.mark.usefixtures("_reset_bridge")

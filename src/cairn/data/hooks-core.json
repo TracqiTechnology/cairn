@@ -4,14 +4,16 @@
   ],
   "Stop": [
     {"script": "fast_hook.py assistant_capture", "timeout": 3000, "matcher": ""},
-    {"script": "fast_hook.py session_stop", "timeout": 5000, "matcher": ""}
+    {"script": "fast_hook.py session_stop", "timeout": 5000, "matcher": ""},
+    {"script": "fast_hook.py lessons_prompt", "timeout": 5000, "matcher": ""}
   ],
   "UserPromptSubmit": [
     {"script": "fast_hook.py auto_capture", "timeout": 3000, "matcher": ""},
     {"script": "fast_hook.py surface_prompt", "timeout": 5000, "matcher": ""}
   ],
   "PostToolUse": [
-    {"script": "fast_hook.py surface_memories", "timeout": 5000, "matcher": "Edit|Write|NotebookEdit|Bash|Read"}
+    {"script": "fast_hook.py surface_memories", "timeout": 5000, "matcher": "Edit|Write|NotebookEdit|Bash|Read"},
+    {"script": "fast_hook.py surface_plan", "timeout": 5000, "matcher": "ExitPlanMode"}
   ],
   "PostToolUseFailure": [
     {"script": "fast_hook.py surface_error", "timeout": 5000, "matcher": "Bash"}

@@ -140,7 +140,7 @@ class StoreMixin:
         meta = dict(metadata or {})
         # Every memory carries a one-line summary; rendering shows it and the
         # full content is fetched by id (cairn.memory_format).
-        from cairn.memory_format import cap_summary, derive_summary, normalize_paths
+        from cairn.memory_format import PATH_TYPES, cap_summary, derive_summary, extract_paths, normalize_paths
         _summary = meta.get("summary")
         meta["summary"] = (cap_summary(_summary) if isinstance(_summary, str) and _summary.strip()
                            else derive_summary(content))
@@ -148,6 +148,12 @@ class StoreMixin:
             meta["paths"] = normalize_paths(meta.get("paths"))
             if not meta["paths"]:
                 meta.pop("paths")
+        elif meta.get("event_type") in PATH_TYPES:
+            # Read the files off the text so the memory surfaces when one of
+            # them is opened (hook_server path pass).
+            _found = extract_paths(content)
+            if _found:
+                meta["paths"] = _found
         if sensitivity:
             meta["sensitivity"] = sensitivity
         if session_id:
