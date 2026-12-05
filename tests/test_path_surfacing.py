@@ -97,3 +97,28 @@ def test_a_memory_older_than_the_files_last_change_is_marked(repo, db):
 def test_a_current_memory_is_not_marked(repo, db):
     _put(db, RULE)
     assert "changed since" not in _open(repo)
+
+
+def _bash(repo, command, session="s-bash"):
+    from cairn.server import hook_server as H
+    return H._do_surface({"tool_name": "Bash", "tool_input": json.dumps({"command": command}),
+                          "session_id": session, "cwd": str(repo)})
+
+
+def test_a_bash_read_of_the_file_shows_its_memories(repo, db):
+    """Agents read and edit through Bash (sed -n, grep, sed -i) as often as
+    through Read/Edit; on the regression bench, every agent did. The path
+    pass must see those files too."""
+    nid = _put(db, RULE)
+    assert nid[:12] in _bash(repo, f"sed -n '1,40p' {FILE}")
+
+
+def test_a_bash_command_after_cd_resolves_relative_paths(repo, db):
+    nid = _put(db, RULE)
+    block = _bash(repo, "cd app/src && grep -n runBlocking main/java/com/tracqi/TimingService.kt | head")
+    assert nid[:12] in block
+
+
+def test_a_bash_command_naming_no_file_surfaces_nothing(repo, db):
+    _put(db, RULE)
+    assert "About" not in _bash(repo, "git status && ls app")

@@ -249,6 +249,42 @@ def _file_path_from_payload(payload: Dict[str, Any]) -> str:
     return ""
 
 
+_SKIP_DIRS = ("node_modules/", "/deps/", "/_build/", "/.git/", "/build/", "/dist/")
+_MAX_BASH_FILES = 3
+
+
+def _files_from_bash(command: str, cwd: str) -> list:
+    """Existing files a shell command reads or edits (``sed -n '1,40p' f``,
+    ``grep x f``, ``sed -i ... f``, ``cd d && cat f``), resolved against the
+    working directory and any ``cd`` before them. Agents read and edit
+    through Bash as often as through Read/Edit."""
+    import shlex
+    try:
+        tokens = shlex.split(command.replace("&&", " && ").replace(";", " ; ").replace("|", " | "))
+    except ValueError:
+        tokens = command.split()
+    base, out, after_cd = cwd or os.getcwd(), [], False
+    for tok in tokens:
+        if after_cd:
+            after_cd = False
+            cand = tok if os.path.isabs(tok) else os.path.join(base, tok)
+            if os.path.isdir(cand):
+                base = os.path.normpath(cand)
+            continue
+        if tok == "cd":
+            after_cd = True
+            continue
+        if tok.startswith("-") or ("/" not in tok and "." not in tok):
+            continue
+        cand = os.path.normpath(tok if os.path.isabs(tok) else os.path.join(base, tok))
+        if not os.path.isfile(cand) or any(d in cand for d in _SKIP_DIRS) or cand in out:
+            continue
+        out.append(cand)
+        if len(out) >= _MAX_BASH_FILES:
+            break
+    return out
+
+
 def _do_surface(payload: Dict[str, Any]) -> str:
     """Synchronous surfacing. Runs in the DB executor. Returns a
     ``[MEMORY_CONTEXT]`` packet block (rendered by
@@ -267,6 +303,16 @@ def _do_surface(payload: Dict[str, Any]) -> str:
     """
     cfg = _cfg()
     file_path = _file_path_from_payload(payload)
+    bash_files: list = []
+    if not file_path and payload.get("tool_name") == "Bash":
+        raw = payload.get("tool_input")
+        try:
+            ti = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except ValueError:
+            ti = {}
+        bash_files = _files_from_bash(str((ti or {}).get("command") or ""),
+                                      payload.get("cwd") or payload.get("project") or "")
+        file_path = bash_files[0] if bash_files else ""
     if not file_path:
         return ""
 
@@ -303,12 +349,13 @@ def _do_surface(payload: Dict[str, Any]) -> str:
 
     # --- Pass 0: memories that name this file (exact path, once per session) ---
     if file_project:
-        try:
-            path_lines, path_ids = _path_memories(file_path, file_project, session_id)
-            lines.extend(path_lines)
-            pass1_used |= path_ids
-        except Exception as e:
-            logger.debug("surface path pass failed: %s", e)
+        for path in (bash_files or [file_path]):
+            try:
+                path_lines, path_ids = _path_memories(path, file_project, session_id)
+                lines.extend(path_lines)
+                pass1_used |= path_ids
+            except Exception as e:
+                logger.debug("surface path pass failed: %s", e)
 
     def _emit(pkt) -> None:
         if pkt.get("memories_used"):

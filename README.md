@@ -11,7 +11,7 @@
 
 Cairn is a memory store for AI coding agents. It keeps decisions, lessons, error patterns, and preferences in one SQLite database on your machine, shares them across every repo, worktree, and session, and serves them to Claude Code or any other MCP client. Embeddings and reranking run locally, and nothing leaves the machine unless you configure an LLM provider for the optional background jobs.
 
-Retrieval benchmarks well: 0.968 Recall@5 on LongMemEval, the highest of the three systems measured under the same protocol. In about four months of our own use, the effect on agent work was mixed. See [Benchmarks](#benchmarks) and [Results in real use](#results-in-real-use).
+Retrieval benchmarks well: 0.968 Recall@5 on LongMemEval, the highest of the three systems measured under the same protocol. On agent work, Cairn helps where the repo can't: when a task runs into a decision, ruling or environment fact that was never written into the code or docs. It doesn't speed up ordinary bug fixing. See [Benchmarks](#benchmarks) and [Where it helps](#where-it-helps).
 
 ```sh
 pip install "cairn-memory[server]"
@@ -23,7 +23,7 @@ cairn setup
 - **One shared store.** A single SQLite database in `~/.cairn`, with sqlite-vec and FTS5. Every session on the machine reads and writes it, so a decision recorded in one repo is available in the next.
 - **Capture.** Agents store memories with `cairn_store`. Session hooks also capture failed commands, decisions stated in prompts, and end-of-session summaries. Restated facts are deduplicated, and near-duplicates are merged into the existing memory instead of stored again.
 - **Retrieval.** Each query runs over four channels (vector, BM25, time range, tags and entities), fuses them with Reciprocal Rank Fusion, and reranks with a local cross-encoder. If nothing clears the score floor, the query returns nothing.
-- **Ambient surfacing.** When an agent reads or edits a file, a hook adds a short block of relevant memories to its context without a tool call.
+- **Ambient surfacing.** Hooks add a short block of relevant memories to the agent's context without a tool call: on each prompt, on a failed command, when a plan is approved, and the first time a file is read or edited (including through shell commands such as `sed -n` or `grep`), where memories about that exact file come first.
 - **Forgetting.** Memories decay on a per-type half-life that slows with use. Decisions, preferences, constraints, and error patterns never decay. Every removal is written to a log.
 - **Built-in eval.** Judged probe sets, paired A/B tests on any config knob, and an MRR history that `cairn doctor` checks for regressions.
 
@@ -75,10 +75,30 @@ An audit of that store (3,500 memories, 13,400 logged queries) found these probl
 
 On the 113-probe set, the fixed code returned the same results as the old code for 111 probes. The fixes are on `main` under [Unreleased](CHANGELOG.md#unreleased) and are not yet in a PyPI release.
 
-Not yet measured:
+### Where it helps
 
-- Whether the fixes change agent outcomes.
-- How often agents call the tools, and whether what they store is useful when it comes back. We think agents struggled with both.
+After the audit fixes, we measured agent outcomes directly. Each task set ran headless Claude Code on tasks from our own repos, with and without Cairn, under identical conditions. Cairn's store was cut at each task's date, so it held only what was known before the work started.
+
+| Task set | Measured | Without Cairn | With Cairn | Cost per run with Cairn |
+| --- | --- | --- | --- | --- |
+| Feature requests that conflict with an earlier decision (12 tasks × 3 runs) | Agent tells the user about the conflict | 14 of 36 | **23 of 36** | **30% lower** ($0.44 vs $0.63), 25% fewer turns |
+| | Agent's change respects the earlier decision | 12 of 36 | **22 of 36** | |
+| Real bug fixes (9 bugs × 4 runs) | Hidden tests pass | 30 of 36 | 30 of 36 | +2%, not significant |
+| Later fixes to code an earlier fix changed (12 tasks × 1 run) | Bug fixed | 5 of 12 | 5 of 12 | +6% |
+| | Earlier fix left intact | 9 of 9 | 9 of 9 | |
+
+**Feature and planning work.** Cairn pays off when a task runs into a decision that isn't written in the repo: a product ruling ("this screen never shows which model generated it"), a constraint from another repo, or an environment fact (a CI flake's cause, a deploy quirk, a device's memory cost). The code shows what was built, not why, or what was ruled out. In these tasks the obvious implementation broke an earlier decision. With Cairn, agents raised the conflict more often, and finished in fewer turns because they didn't have to search for the answer. The conflicts were surfaced automatically: by the prompt hook, and by file surfacing when the agent opened code a decision was about.
+
+**Bug fixing.** No effect. A bug's cause is in the code, and agents find it in a few searches. Our store held nothing that solved a new bug. We also tested the case where a later fix might undo an earlier fix's reasoning (for example, narrowing a transaction an earlier fix deliberately widened). In our repos' history this never happened in a way tests catch: no agent broke the earlier fix, with or without its reasoning in front of it.
+
+**Costs and risks.**
+
+- **Tokens.** About 4k more prompt tokens per session on tasks where nothing in the store is relevant. On tasks where it is, runs are cheaper.
+- **Latency.** The prompt hook adds about 200–400 ms per prompt.
+- **Stale memories.** A memory that has been overruled still surfaces until it is superseded. A memory about a file is marked "the file has changed since" when the file has moved on, but a product ruling has no file to check. When you overrule an earlier decision, tell the agent, so the old memory is superseded instead of resurfacing.
+- **One rule per memory.** A rule buried in a long memory about something else is not found: in the benchmark, the one ruling no arm caught was the last clause of a memory about a different topic.
+
+**What to store.** Most of what automatic capture kept for four months was a record of what a session did, which the code and git history already hold. What helps is what the repo can't hold: rulings and the reason behind them, rejected approaches, cross-repo contracts, and environment facts. Where a fact belongs in a repo, it should go there (CLAUDE.md, docs, LESSONS.md), and the `cairn-lessons` skill proposes those edits at the end of a session. Cairn keeps the rest.
 
 ## Quick start
 

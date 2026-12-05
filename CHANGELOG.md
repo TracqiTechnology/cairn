@@ -14,7 +14,9 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
 - **File-keyed surfacing.** The first time a session reads or edits a file,
   the memories whose `metadata.paths` name it are shown first ("About
   <path>:"), by exact path rather than similarity, once per session. A path
-  written relative to a sub-project matches on a path boundary. A memory
+  written relative to a sub-project matches on a path boundary. Files named
+  in a Bash command (`sed -n`, `grep`, `cat`, after a `cd`) count as read, so
+  agents that read through the shell get the same surfacing. A memory
   older than the file's last commit is marked "the file has changed since".
   Durable memories (decision, lesson, error pattern, constraint) get `paths`
   read off their text when none are given; `cairn cleanup` backfills them
