@@ -25,6 +25,7 @@ from ._types import (
     _deserialize_f32,
     _cosine_similarity,
 )
+from ._search import _scope_sql
 
 logger = logging.getLogger("cairn.sqlite_store")
 
@@ -110,6 +111,8 @@ class RetrievalContext:
     now_mono: float
     # caller does its own access/log accounting (see QueryMixin.record_surfacing)
     ambient: bool = False
+    # hard project scope: a lower-cased slug, "" for none (see QueryMixin.query)
+    strict_project: str = ""
     # --- mutable accumulators (populated in place by phases) ---
     all_results: Dict[str, "MemoryResult"] = field(default_factory=dict)
     node_scores: Dict[str, float] = field(default_factory=dict)
@@ -156,8 +159,19 @@ class QueryMixin:
         _is_retry: bool = False,
         query_embedding: Optional[List[float]] = None,
         ambient: bool = False,
+        strict_project: str = "",
     ) -> List[MemoryResult]:
         """Search memories using vector similarity + text matching.
+
+        ``entity_id`` and ``strict_project`` are hard scopes: a memory is a
+        candidate only if its ``entity_id`` equals *entity_id* exactly and its
+        ``project`` equals *strict_project* (a slug, compared case-insensitively).
+        A memory with no entity / no project never matches a scope that names
+        one. Every retrieval channel applies them in its own query, before the
+        channel's candidate limit, so a scope that holds a small share of the
+        store still gets a full result list; a final check covers graph
+        expansion. ``project_path`` / ``scope`` are the softer ambient-surfacing
+        project filter (unscoped memories pass) and are unrelated.
 
         ``ambient=True`` is for callers that render only part of what comes
         back (the context-packet builder behind hook surfacing): the query then
@@ -207,7 +221,7 @@ class QueryMixin:
                 context_file, tuple(context_tags) if context_tags else (),
                 temporal_range, entity_id, agent_type, query_hint,
                 surfacing_context, temporal_boost_only, perspective,
-                valid_at,
+                valid_at, strict_project,
             )
             with self._cache_lock:
                 cached = self._query_cache.get(_cache_key)
@@ -251,7 +265,7 @@ class QueryMixin:
                         agent_type=agent_type, query_hint=query_hint,
                         surfacing_context=surfacing_context,
                         temporal_boost_only=temporal_boost_only,
-                        ambient=ambient,
+                        ambient=ambient, strict_project=strict_project,
                     )
                     for r in sq_results:
                         if r.id not in merged or r.relevance > merged[r.id].relevance:
@@ -320,6 +334,7 @@ class QueryMixin:
             pw_vec=pw_vec, pw_text=pw_text, pw_word=pw_word, pw_ctx=pw_ctx, pw_graph=pw_graph,
             ctx_min_vec=ctx_min_vec, ctx_min_text=ctx_min_text, ctx_min_composite=ctx_min_composite,
             cache_key=_cache_key, now_mono=now_mono, ambient=ambient,
+            strict_project=(strict_project or "").strip().lower(),
         )
 
         # Phase 1: Vector similarity search
@@ -378,7 +393,10 @@ class QueryMixin:
         # it; the shortcut intentionally bypasses fusion entirely.
         try:
             ctx.entity_ranked.extend(
-                self._entity_term_search(ctx.query_text, ctx.limit, ctx.all_results)
+                self._entity_term_search(
+                    ctx.query_text, ctx.limit, ctx.all_results,
+                    project=ctx.strict_project, entity_id=ctx.entity_id,
+                )
             )
         except Exception as e:
             logger.debug("Entity term channel failed: %s", e)
@@ -425,6 +443,7 @@ class QueryMixin:
                 temporal_boost_only=temporal_boost_only,
                 perspective=perspective,
                 valid_at=valid_at,
+                strict_project=strict_project,
                 original_confidence=_conf,
                 ctx_min_vec=ctx_min_vec,
                 ctx_min_text=ctx_min_text,
@@ -467,27 +486,22 @@ class QueryMixin:
                 if query_emb:
                     vec_mult = 5
                     vec_limit = max(limit * vec_mult, self._MIN_VEC_CANDIDATES)
-                    vec_results = self._vec_query(query_emb, limit=vec_limit)
+                    vec_results = self._vec_query(
+                        query_emb, limit=vec_limit, project=ctx.strict_project, entity_id=entity_id,
+                    )
                     if vec_results:
                         # Batch hydration: single WHERE IN query instead of N individual SELECTs
                         rowids = [rowid for rowid, _ in vec_results]
                         distances = {rowid: dist for rowid, dist in vec_results}
                         placeholders = ",".join("?" * len(rowids))
-                        if entity_id:
-                            rows = self._conn.execute(
-                                f"""SELECT id, node_id, content, metadata, created_at,
-                                           access_count, last_accessed, ttl_seconds
-                                    FROM memories WHERE id IN ({placeholders})
-                                    AND (entity_id = ? OR entity_id IS NULL)""",
-                                (*rowids, entity_id),
-                            ).fetchall()
-                        else:
-                            rows = self._conn.execute(
-                                f"""SELECT id, node_id, content, metadata, created_at,
-                                           access_count, last_accessed, ttl_seconds
-                                    FROM memories WHERE id IN ({placeholders})""",
-                                rowids,
-                            ).fetchall()
+                        scope_conds, scope_params = _scope_sql(ctx.strict_project, entity_id)
+                        scope_sql = "".join(f" AND {c}" for c in scope_conds)
+                        rows = self._conn.execute(
+                            f"""SELECT id, node_id, content, metadata, created_at,
+                                       access_count, last_accessed, ttl_seconds
+                                FROM memories WHERE id IN ({placeholders}){scope_sql}""",
+                            (*rowids, *scope_params),
+                        ).fetchall()
                         for row in rows:
                             db_rowid = row[0]
                             result = self._row_to_result(row[1:])
@@ -512,7 +526,9 @@ class QueryMixin:
         text_ranked = ctx.text_ranked
         temporal_ranked = ctx.temporal_ranked
         text_mult = 4 if temporal_range else 3
-        text_results = self._text_search(query_text, limit=limit * text_mult, entity_id=entity_id)
+        text_results = self._text_search(
+            query_text, limit=limit * text_mult, entity_id=entity_id, project=ctx.strict_project,
+        )
         for result in text_results:
             if result.id not in all_results:
                 all_results[result.id] = result
@@ -525,6 +541,7 @@ class QueryMixin:
                 temporal_ranked.extend(
                     self._temporal_search(
                         t_start, t_end, limit=limit * 3, entity_id=entity_id,
+                        project=ctx.strict_project,
                     )
                 )
                 # Batch-hydrate any new results (was one SELECT per node)
@@ -557,6 +574,8 @@ class QueryMixin:
     def _entity_term_search(
         self, query_text: str, limit: int,
         all_results: Dict[str, "MemoryResult"],
+        project: str = "",
+        entity_id: Optional[str] = None,
     ) -> List[Tuple[str, float]]:
         """Structured-field match channel: query tokens against metadata tags
         (which include extracted fact terms), the project column, and
@@ -567,6 +586,10 @@ class QueryMixin:
         Returns [(node_id, score)] ranked by hit count; empty list when the
         query yields no candidate entity tokens (channel skipped).
         Replaces the removed Pro entity-graph expansion.
+
+        ``project`` and ``entity_id`` are hard scopes (see ``_scope_sql``);
+        without them this channel would name memories of any project, because
+        it matches on tags and the project column rather than on the scope.
         """
         import re as _re
 
@@ -596,6 +619,8 @@ class QueryMixin:
         hit_exprs.append("(COALESCE(entity_id, '') = ?)")
         params.append(tokens[0])
 
+        scope_conds, scope_params = _scope_sql(project, entity_id)
+        scope_sql = "".join(f" AND {c}" for c in scope_conds)
         sql = f"""
             SELECT node_id, content, metadata, created_at,
                    access_count, last_accessed, ttl_seconds, hits
@@ -603,11 +628,12 @@ class QueryMixin:
                          access_count, last_accessed, ttl_seconds,
                          ({" + ".join(hit_exprs)}) AS hits
                   FROM memories
-                  WHERE (status IS NULL OR status NOT IN ('superseded', 'archived')))
+                  WHERE (status IS NULL OR status NOT IN ('superseded', 'archived')){scope_sql})
             WHERE hits > 0
             ORDER BY hits DESC, created_at DESC
             LIMIT ?
         """
+        params.extend(scope_params)
         params.append(limit * 3)
         try:
             rows = self._conn.execute(sql, params).fetchall()
@@ -680,7 +706,7 @@ class QueryMixin:
                     continue
                 try:
                     var_results = self._text_search(
-                        variant, limit=limit * 2, entity_id=entity_id,
+                        variant, limit=limit * 2, entity_id=entity_id, project=ctx.strict_project,
                     )
                     for result in var_results:
                         if result.id not in all_results:
@@ -713,26 +739,21 @@ class QueryMixin:
                             continue
                         try:
                             vec_limit = max(limit * 3, self._MIN_VEC_CANDIDATES)
-                            vec_results = self._vec_query(emb, limit=vec_limit)
+                            vec_results = self._vec_query(
+                                emb, limit=vec_limit, project=ctx.strict_project, entity_id=entity_id,
+                            )
                             if vec_results:
                                 rowids = [rowid for rowid, _ in vec_results]
                                 distances = {rowid: dist for rowid, dist in vec_results}
                                 placeholders = ",".join("?" * len(rowids))
-                                if entity_id:
-                                    rows = self._conn.execute(
-                                        f"""SELECT id, node_id, content, metadata, created_at,
-                                                   access_count, last_accessed, ttl_seconds
-                                            FROM memories WHERE id IN ({placeholders})
-                                            AND (entity_id = ? OR entity_id IS NULL)""",
-                                        (*rowids, entity_id),
-                                    ).fetchall()
-                                else:
-                                    rows = self._conn.execute(
-                                        f"""SELECT id, node_id, content, metadata, created_at,
-                                                   access_count, last_accessed, ttl_seconds
-                                            FROM memories WHERE id IN ({placeholders})""",
-                                        rowids,
-                                    ).fetchall()
+                                scope_conds, scope_params = _scope_sql(ctx.strict_project, entity_id)
+                                scope_sql = "".join(f" AND {c}" for c in scope_conds)
+                                rows = self._conn.execute(
+                                    f"""SELECT id, node_id, content, metadata, created_at,
+                                               access_count, last_accessed, ttl_seconds
+                                        FROM memories WHERE id IN ({placeholders}){scope_sql}""",
+                                    (*rowids, *scope_params),
+                                ).fetchall()
                                 for row in rows:
                                     db_rowid = row[0]
                                     result = self._row_to_result(row[1:])
@@ -831,6 +852,36 @@ class QueryMixin:
                 etype = node.metadata.get("event_type", "")
                 if etype == "user_preference":
                     node_scores[nid] *= 1.5  # Extra boost for preference matches
+
+    def _out_of_scope_ids(
+        self, node_ids: List[str], project: str, entity_id: Optional[str]
+    ) -> Set[str]:
+        """Of *node_ids*, those that fall outside the hard project / entity scope.
+
+        Read from the ``project`` / ``entity_id`` columns (the authority the
+        channels filter on), not from metadata, which does not always carry
+        the entity. A scope with neither argument excludes nothing.
+        """
+        conditions, params = _scope_sql(project, entity_id)
+        if not node_ids or not conditions:
+            return set()
+        in_scope: Set[str] = set()
+        try:
+            for start in range(0, len(node_ids), 500):
+                chunk = node_ids[start:start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                in_scope.update(
+                    row[0] for row in self._conn.execute(
+                        f"SELECT node_id FROM memories WHERE node_id IN ({placeholders}) "
+                        f"AND {' AND '.join(conditions)}",
+                        (*chunk, *params),
+                    )
+                )
+        except Exception as e:
+            # Fail closed: a scope that cannot be checked admits nothing.
+            logger.warning("scope check failed, dropping candidates: %s", e)
+            return set(node_ids)
+        return set(node_ids) - in_scope
 
     def _query_phase_filter(self, ctx: "RetrievalContext") -> None:
         """Phase 4: Filter expired, superseded, flagged, infrastructure, and scoped results."""
@@ -932,6 +983,12 @@ class QueryMixin:
                 if node_session and node_session != session_id:
                     del all_results[nid]
                     node_scores.pop(nid, None)
+
+        # Hard project / entity scope. Every channel already filters in SQL;
+        # this is the check that holds when one of them is added or changed.
+        for nid in self._out_of_scope_ids(list(all_results), ctx.strict_project, ctx.entity_id):
+            del all_results[nid]
+            node_scores.pop(nid, None)
 
     def _query_phase_boost(self, ctx: "RetrievalContext") -> None:
         """Phase 5: Contextual re-ranking, cluster boost, temporal constraint, entity/agent filter."""
@@ -1056,7 +1113,7 @@ class QueryMixin:
                     logger.debug("Batch entity lookup failed: %s", e)
             for nid in all_results:
                 resolved = meta_resolved.get(nid)
-                if resolved == entity_id or resolved is None:
+                if resolved == entity_id:
                     filtered_ids.add(nid)
             _filtered = {k: v for k, v in node_scores.items() if k in filtered_ids}
             node_scores.clear()
@@ -1107,6 +1164,9 @@ class QueryMixin:
             try:
                 top_ids = sorted(node_scores, key=node_scores.get, reverse=True)[:5]
                 existing_ids = set(node_scores.keys())
+                # Edges join memories of different projects and entities; a
+                # neighbour has to satisfy the hard scope like any candidate.
+                _scoped = bool(ctx.strict_project or ctx.entity_id)
                 for seed_id in top_ids:
                     chain = self.get_related_chain(
                         seed_id, max_hops=_MAX_GRAPH_HOPS, min_weight=0.2,
@@ -1125,6 +1185,10 @@ class QueryMixin:
                         weight = entry["weight"]
                         nbr_score = seed_score * (_HOP_DECAY ** hop) * min(weight, 1.0) * pw_graph
                         if nbr_score >= self._MIN_COMPOSITE_SCORE:
+                            if _scoped and self._out_of_scope_ids(
+                                [nbr_id], ctx.strict_project, ctx.entity_id
+                            ):
+                                continue
                             all_results[nbr_id] = result
                             node_scores[nbr_id] = nbr_score
                             existing_ids.add(nbr_id)
@@ -1304,6 +1368,7 @@ class QueryMixin:
         temporal_boost_only: bool,
         perspective: Optional[str],
         valid_at: Optional[str],
+        strict_project: str,
         original_confidence: float,
         ctx_min_vec: float,
         ctx_min_text: float,
@@ -1338,6 +1403,7 @@ class QueryMixin:
             temporal_boost_only=temporal_boost_only,
             perspective=perspective,
             valid_at=valid_at,
+            strict_project=strict_project,
             _is_retry=True,            # Prevent infinite loops
         )
 

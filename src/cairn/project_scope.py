@@ -170,6 +170,31 @@ def resolve_project(value: Optional[str]) -> str:
     return slug
 
 
+def scope_filter(value: Optional[str]) -> str:
+    """The value a query's ``project`` argument is matched against.
+
+    The canonical slug of *value* (a slug or a path, see :func:`resolve_project`),
+    lower-cased because stored slugs are compared case-insensitively. ``""``
+    means no project filter: nothing was given, or it names no project (the
+    filesystem root, the home directory).
+    """
+    return resolve_project(value).lower()
+
+
+def scope_kwargs(project: Optional[str], entity_id: Optional[str]) -> Dict[str, str]:
+    """Hard-scope keyword arguments for the store's listing methods
+    (``get_by_type``, ``get_recent``, ``get_timeline`` ...): ``project=<slug>``
+    and ``entity_id=<id>`` for whichever was given. Empty when neither was, so
+    an unscoped call reaches the store unchanged."""
+    kwargs: Dict[str, str] = {}
+    slug = scope_filter(project)
+    if slug:
+        kwargs["project"] = slug
+    if entity_id:
+        kwargs["entity_id"] = entity_id
+    return kwargs
+
+
 def same_project(a: Optional[str], b: Optional[str]) -> bool:
     """True when two project values (slug or path, either side) name one project.
     Two unscoped values match each other; scoped never matches unscoped."""

@@ -27,11 +27,47 @@ logger = logging.getLogger("cairn.sqlite_store")
 _ACTIVE_STATUS_SQL = "(status IS NULL OR status NOT IN ('superseded', 'archived'))"
 
 
+def _scope_sql(
+    project: str = "", entity_id: Optional[str] = None, prefix: str = ""
+) -> Tuple[List[str], List[Any]]:
+    """SQL predicates for a hard project / entity scope.
+
+    ``project`` is a slug (see :mod:`cairn.project_scope`), compared
+    case-insensitively against the ``project`` column; ``entity_id`` must equal
+    the ``entity_id`` column exactly. A memory without a project (or without an
+    entity) never satisfies a scope that names one: NULL fails ``=``.
+    ``prefix`` qualifies the columns (``"m."``) when the table is aliased.
+    Empty arguments add no predicate.
+    """
+    conditions: List[str] = []
+    params: List[Any] = []
+    project = (project or "").strip().lower()
+    if project:
+        conditions.append(f"LOWER({prefix}project) = ?")
+        params.append(project)
+    if entity_id:
+        conditions.append(f"{prefix}entity_id = ?")
+        params.append(entity_id)
+    return conditions, params
+
+
 class SearchMixin:
     """Search, retrieval, and caching methods extracted from SQLiteStore."""
 
-    def _vec_query(self, embedding: List[float], limit: int = 10) -> List[tuple]:
+    def _vec_query(
+        self,
+        embedding: List[float],
+        limit: int = 10,
+        project: str = "",
+        entity_id: Optional[str] = None,
+    ) -> List[tuple]:
         """Query the sqlite-vec virtual table. Returns [(rowid, distance), ...].
+
+        ``project`` / ``entity_id`` restrict the search to memories in that scope
+        *before* the nearest ``limit`` are taken (see :func:`_scope_sql`): the
+        scope is a ``rowid IN (...)`` constraint of the KNN itself, so a scope
+        holding a small share of the store still gets ``limit`` candidates
+        instead of whatever part of the store-wide top ``limit`` it owns.
 
         Holds ``self._lock`` for the duration: sqlite-vec's vec0 virtual table
         keeps C-level prepared-statement state on the connection, and using
@@ -40,27 +76,40 @@ class SearchMixin:
         3.12/3.14 SIGSEGV in ``_pysqlite_query_execute`` under concurrent
         ``store()``).
         """
+        conditions, scope_params = _scope_sql(project, entity_id)
         if not self._vec_available:
-            return self._brute_force_vec_query(embedding, limit)
+            return self._brute_force_vec_query(embedding, limit, scope=(conditions, scope_params))
         try:
             with self._lock:
-                rows = self._conn.execute(
-                    "SELECT rowid, distance FROM memories_vec WHERE embedding MATCH ? AND k = ?",
-                    (_serialize_f32(embedding), limit),
-                ).fetchall()
+                if conditions:
+                    rows = self._conn.execute(
+                        "SELECT rowid, distance FROM memories_vec WHERE embedding MATCH ? AND k = ? "
+                        f"AND rowid IN (SELECT id FROM memories WHERE {' AND '.join(conditions)})",
+                        (_serialize_f32(embedding), limit, *scope_params),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT rowid, distance FROM memories_vec WHERE embedding MATCH ? AND k = ?",
+                        (_serialize_f32(embedding), limit),
+                    ).fetchall()
             return rows
         except Exception as e:
             logger.debug(f"Vec query failed: {e}")
+            if conditions:
+                # A vec0 build without rowid-IN support must not silently return
+                # nothing for a scoped query: the canonical embeddings can answer.
+                return self._brute_force_vec_query(embedding, limit, scope=(conditions, scope_params))
             return []
 
-    def _brute_force_vec_query(self, embedding, limit: int):
+    def _brute_force_vec_query(self, embedding, limit: int, scope=None):
         """KNN over the canonical memory_embeddings table, no extension needed.
 
         Same contract as the vec0 path: [(rowid, cosine_distance), ...],
         ascending distance. The store-side matrix is cached per embedding
         generation (any upsert/delete bumps it); a few thousand memories at
         768 dims is a couple of milliseconds with numpy and still fine in
-        pure Python.
+        pure Python. ``scope`` is ``(conditions, params)`` from
+        :func:`_scope_sql`; only memories satisfying it are ranked.
         """
         try:
             gen = getattr(self, "_embedding_generation", 0)
@@ -75,6 +124,16 @@ class SearchMixin:
                 cache = (gen, ids, vecs)
                 self._brute_cache = cache
             _, ids, vecs = cache
+            if scope and scope[0]:
+                with self._lock:
+                    allowed = {
+                        r[0] for r in self._conn.execute(
+                            f"SELECT id FROM memories WHERE {' AND '.join(scope[0])}", scope[1]
+                        )
+                    }
+                keep = [i for i, mid in enumerate(ids) if mid in allowed]
+                ids = [ids[i] for i in keep]
+                vecs = [vecs[i] for i in keep]
             if not ids:
                 return []
             import math
@@ -139,12 +198,25 @@ class SearchMixin:
             return None
         return cleaned
 
-    def _text_search(self, query_text: str, limit: int = 20, entity_id: Optional[str] = None) -> List[MemoryResult]:
-        """Text-based search using FTS5 (fast) or LIKE fallback."""
+    def _text_search(
+        self,
+        query_text: str,
+        limit: int = 20,
+        entity_id: Optional[str] = None,
+        project: str = "",
+    ) -> List[MemoryResult]:
+        """Text-based search using FTS5 (fast) or LIKE fallback.
+
+        ``entity_id`` and ``project`` are hard scopes (see :func:`_scope_sql`),
+        part of the WHERE clause so they apply before ``limit``.
+        """
         query_lower = query_text.lower()
         words = [w for w in query_lower.split() if len(w) > 2]
         if not words:
             return []
+
+        scope_conds, scope_params = _scope_sql(project, entity_id, prefix="m.")
+        scope_sql = "".join(f" AND {c}" for c in scope_conds)
 
         # Sanitize words for FTS5 (strip special chars, filter reserved words)
         fts_words = []
@@ -172,29 +244,16 @@ class SearchMixin:
                     kw_weight = float(os.environ.get("CAIRN_FTS_KW_WEIGHT", "1.0"))
                 except ValueError:
                     kw_weight = 1.0
-                if entity_id:
-                    rows = self._conn.execute(
-                        """SELECT m.node_id, m.content, m.metadata, m.created_at,
-                                   m.access_count, m.last_accessed, m.ttl_seconds,
-                                   bm25(memories_fts, 1.0, ?) AS w_rank
-                            FROM memories_fts f
-                            JOIN memories m ON f.rowid = m.id
-                            WHERE memories_fts MATCH ?
-                            AND (m.entity_id = ? OR m.entity_id IS NULL)
-                            ORDER BY w_rank LIMIT ?""",
-                        (kw_weight, fts_terms, entity_id, limit * 3),
-                    ).fetchall()
-                else:
-                    rows = self._conn.execute(
-                        """SELECT m.node_id, m.content, m.metadata, m.created_at,
-                                   m.access_count, m.last_accessed, m.ttl_seconds,
-                                   bm25(memories_fts, 1.0, ?) AS w_rank
-                            FROM memories_fts f
-                            JOIN memories m ON f.rowid = m.id
-                            WHERE memories_fts MATCH ?
-                            ORDER BY w_rank LIMIT ?""",
-                        (kw_weight, fts_terms, limit * 3),
-                    ).fetchall()
+                rows = self._conn.execute(
+                    f"""SELECT m.node_id, m.content, m.metadata, m.created_at,
+                               m.access_count, m.last_accessed, m.ttl_seconds,
+                               bm25(memories_fts, 1.0, ?) AS w_rank
+                        FROM memories_fts f
+                        JOIN memories m ON f.rowid = m.id
+                        WHERE memories_fts MATCH ?{scope_sql}
+                        ORDER BY w_rank LIMIT ?""",
+                    (kw_weight, fts_terms, *scope_params, limit * 3),
+                ).fetchall()
 
                 if not rows:
                     return []
@@ -246,29 +305,16 @@ class SearchMixin:
                         _types_mod._last_fts_rebuild = _fts_now
                         logger.info("FTS5 index rebuilt successfully")
                         # Retry the query once after repair
-                        if entity_id:
-                            rows = self._conn.execute(
-                                """SELECT m.node_id, m.content, m.metadata, m.created_at,
-                                           m.access_count, m.last_accessed, m.ttl_seconds,
-                                           f.rank
-                                    FROM memories_fts f
-                                    JOIN memories m ON f.rowid = m.id
-                                    WHERE memories_fts MATCH ?
-                                    AND (m.entity_id = ? OR m.entity_id IS NULL)
-                                    ORDER BY f.rank LIMIT ?""",
-                                (fts_terms, entity_id, limit * 3),
-                            ).fetchall()
-                        else:
-                            rows = self._conn.execute(
-                                """SELECT m.node_id, m.content, m.metadata, m.created_at,
-                                           m.access_count, m.last_accessed, m.ttl_seconds,
-                                           f.rank
-                                    FROM memories_fts f
-                                    JOIN memories m ON f.rowid = m.id
-                                    WHERE memories_fts MATCH ?
-                                    ORDER BY f.rank LIMIT ?""",
-                                (fts_terms, limit * 3),
-                            ).fetchall()
+                        rows = self._conn.execute(
+                            f"""SELECT m.node_id, m.content, m.metadata, m.created_at,
+                                       m.access_count, m.last_accessed, m.ttl_seconds,
+                                       f.rank
+                                FROM memories_fts f
+                                JOIN memories m ON f.rowid = m.id
+                                WHERE memories_fts MATCH ?{scope_sql}
+                                ORDER BY f.rank LIMIT ?""",
+                            (fts_terms, *scope_params, limit * 3),
+                        ).fetchall()
                         if not rows:
                             return []
                         results = []
@@ -300,12 +346,15 @@ class SearchMixin:
         # Fallback: LIKE-based search (O(n))
         conditions = " OR ".join(["LOWER(content) LIKE ?" for _ in words])
         params = [f"%{w}%" for w in words]
+        like_scope_conds, like_scope_params = _scope_sql(project, entity_id)
+        like_scope_sql = "".join(f" AND {c}" for c in like_scope_conds)
+        params.extend(like_scope_params)
         params.append(limit * 3)
 
         rows = self._conn.execute(
             f"""SELECT node_id, content, metadata, created_at,
                        access_count, last_accessed, ttl_seconds
-                FROM memories WHERE ({conditions})
+                FROM memories WHERE ({conditions}){like_scope_sql}
                 ORDER BY created_at DESC LIMIT ?""",
             params,
         ).fetchall()
@@ -327,12 +376,14 @@ class SearchMixin:
         end_date: str,
         limit: int = 50,
         entity_id: Optional[str] = None,
+        project: str = "",
     ) -> List[Tuple[str, float]]:
         """Temporal retrieval channel (P4): score memories by date proximity.
 
         Returns [(node_id, proximity_score), ...] sorted by score descending.
         Memories within the date range score highest; nearby memories get
-        distance-decayed scores.
+        distance-decayed scores. ``entity_id`` and ``project`` are hard scopes
+        (see :func:`_scope_sql`) applied before ``limit``.
         """
         try:
             from datetime import datetime as dt
@@ -346,29 +397,18 @@ class SearchMixin:
             wide_start = (t_start - timedelta(days=range_days)).isoformat()
             wide_end = (t_end + timedelta(days=range_days)).isoformat()
 
-            if entity_id:
-                rows = self._conn.execute(
-                    """SELECT node_id, referenced_date, created_at
-                       FROM memories
-                       WHERE (
-                           (referenced_date BETWEEN ? AND ?)
-                           OR (referenced_date IS NULL AND created_at BETWEEN ? AND ?)
-                       )
-                       AND (entity_id = ? OR entity_id IS NULL)
-                       LIMIT ?""",
-                    (wide_start, wide_end, wide_start, wide_end, entity_id, limit),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """SELECT node_id, referenced_date, created_at
-                       FROM memories
-                       WHERE (
-                           (referenced_date BETWEEN ? AND ?)
-                           OR (referenced_date IS NULL AND created_at BETWEEN ? AND ?)
-                       )
-                       LIMIT ?""",
-                    (wide_start, wide_end, wide_start, wide_end, limit),
-                ).fetchall()
+            scope_conds, scope_params = _scope_sql(project, entity_id)
+            scope_sql = "".join(f" AND {c}" for c in scope_conds)
+            rows = self._conn.execute(
+                f"""SELECT node_id, referenced_date, created_at
+                    FROM memories
+                    WHERE (
+                        (referenced_date BETWEEN ? AND ?)
+                        OR (referenced_date IS NULL AND created_at BETWEEN ? AND ?)
+                    ){scope_sql}
+                    LIMIT ?""",
+                (wide_start, wide_end, wide_start, wide_end, *scope_params, limit),
+            ).fetchall()
 
             scored: List[Tuple[str, float]] = []
             for nid, ref_date, created_at in rows:
@@ -478,39 +518,47 @@ class SearchMixin:
     # ------------------------------------------------------------------
 
     def get_by_type(
-        self, event_type: str, limit: int = 100, entity_id: Optional[str] = None
+        self,
+        event_type: str,
+        limit: int = 100,
+        entity_id: Optional[str] = None,
+        project: str = "",
     ) -> List[MemoryResult]:
-        """Get memories by event type, sorted by recency."""
-        if entity_id:
-            rows = self._conn.execute(
-                f"""SELECT node_id, content, metadata, created_at,
-                          access_count, last_accessed, ttl_seconds
-                   FROM memories WHERE event_type = ?
-                   AND (entity_id = ? OR entity_id IS NULL)
-                   AND {_ACTIVE_STATUS_SQL}
-                   ORDER BY created_at DESC LIMIT ?""",
-                (event_type, entity_id, limit),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                f"""SELECT node_id, content, metadata, created_at,
-                          access_count, last_accessed, ttl_seconds
-                   FROM memories WHERE event_type = ?
-                   AND {_ACTIVE_STATUS_SQL}
-                   ORDER BY created_at DESC LIMIT ?""",
-                (event_type, limit),
-            ).fetchall()
-        return [self._row_to_result(row) for row in rows]
+        """Get memories by event type, sorted by recency.
 
-    def get_by_session(self, session_id: str, limit: int = 100) -> List[MemoryResult]:
-        """Get memories by session ID, sorted by recency."""
+        ``entity_id`` and ``project`` are hard scopes (see :func:`_scope_sql`)
+        applied before ``limit``.
+        """
+        scope_conds, scope_params = _scope_sql(project, entity_id)
+        scope_sql = "".join(f" AND {c}" for c in scope_conds)
         rows = self._conn.execute(
             f"""SELECT node_id, content, metadata, created_at,
                       access_count, last_accessed, ttl_seconds
-               FROM memories WHERE session_id = ?
+               FROM memories WHERE event_type = ?{scope_sql}
                AND {_ACTIVE_STATUS_SQL}
                ORDER BY created_at DESC LIMIT ?""",
-            (session_id, limit),
+            (event_type, *scope_params, limit),
+        ).fetchall()
+        return [self._row_to_result(row) for row in rows]
+
+    def get_by_session(
+        self,
+        session_id: str,
+        limit: int = 100,
+        entity_id: Optional[str] = None,
+        project: str = "",
+    ) -> List[MemoryResult]:
+        """Get memories by session ID, sorted by recency (hard scopes as in
+        :meth:`get_by_type`)."""
+        scope_conds, scope_params = _scope_sql(project, entity_id)
+        scope_sql = "".join(f" AND {c}" for c in scope_conds)
+        rows = self._conn.execute(
+            f"""SELECT node_id, content, metadata, created_at,
+                      access_count, last_accessed, ttl_seconds
+               FROM memories WHERE session_id = ?{scope_sql}
+               AND {_ACTIVE_STATUS_SQL}
+               ORDER BY created_at DESC LIMIT ?""",
+            (session_id, *scope_params, limit),
         ).fetchall()
         return [self._row_to_result(row) for row in rows]
 
@@ -793,16 +841,25 @@ class SearchMixin:
                         break
         return results
 
-    def get_timeline(self, days: int = 7, limit_per_day: int = 10) -> Dict[str, List[MemoryResult]]:
-        """Get memories grouped by date for the last N days."""
+    def get_timeline(
+        self,
+        days: int = 7,
+        limit_per_day: int = 10,
+        entity_id: Optional[str] = None,
+        project: str = "",
+    ) -> Dict[str, List[MemoryResult]]:
+        """Get memories grouped by date for the last N days (hard scopes as in
+        :meth:`get_by_type`)."""
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        scope_conds, scope_params = _scope_sql(project, entity_id)
+        scope_sql = "".join(f" AND {c}" for c in scope_conds)
         rows = self._conn.execute(
-            """SELECT node_id, content, metadata, created_at,
+            f"""SELECT node_id, content, metadata, created_at,
                       access_count, last_accessed, ttl_seconds
                FROM memories
-               WHERE created_at >= ?
+               WHERE created_at >= ?{scope_sql}
                ORDER BY created_at DESC""",
-            (cutoff,),
+            (cutoff, *scope_params),
         ).fetchall()
         timeline: Dict[str, List[MemoryResult]] = {}
         for row in rows:
@@ -824,7 +881,12 @@ class SearchMixin:
         scope: str = "project",
         entity_id: Optional[str] = None,
     ) -> List[MemoryResult]:
-        """Exact substring search across memories."""
+        """Exact substring search across memories.
+
+        ``project_path`` (a slug) and ``entity_id`` are hard scopes, see
+        :func:`_scope_sql`: a memory without a project or entity never
+        matches a scope that names one. They apply before ``limit``.
+        """
         conditions = []
         params = []
 
@@ -839,13 +901,11 @@ class SearchMixin:
             conditions.append("event_type = ?")
             params.append(event_type)
 
-        if project_path and scope == "project":
-            conditions.append("(project IS NULL OR project = '' OR project = ?)")
-            params.append(project_path)
-
-        if entity_id:
-            conditions.append("(entity_id = ? OR entity_id IS NULL)")
-            params.append(entity_id)
+        scope_conds, scope_params = _scope_sql(
+            project_path if scope == "project" else "", entity_id
+        )
+        conditions.extend(scope_conds)
+        params.extend(scope_params)
 
         conditions.append(_ACTIVE_STATUS_SQL)
 
@@ -880,6 +940,9 @@ class SearchMixin:
         is tens of milliseconds. Content is sliced to 8000 chars per row to
         bound backtracking on pathological rows.
 
+        ``project_path`` (a slug) and ``entity_id`` are hard scopes, see
+        :func:`_scope_sql`; they apply in SQL, before the scan and ``limit``.
+
         Raises ValueError on empty/oversize/invalid/catastrophic patterns.
         """
         import re as _re
@@ -904,12 +967,11 @@ class SearchMixin:
         if event_type:
             conditions.append("event_type = ?")
             params.append(event_type)
-        if project_path and scope == "project":
-            conditions.append("(project IS NULL OR project = '' OR project = ?)")
-            params.append(project_path)
-        if entity_id:
-            conditions.append("(entity_id = ? OR entity_id IS NULL)")
-            params.append(entity_id)
+        scope_conds, scope_params = _scope_sql(
+            project_path if scope == "project" else "", entity_id
+        )
+        conditions.extend(scope_conds)
+        params.extend(scope_params)
 
         cursor = self._conn.execute(
             f"""SELECT node_id, content, metadata, created_at,
@@ -951,14 +1013,18 @@ class SearchMixin:
 
         return list(results.values())[:limit]
 
-    def get_recent(self, limit: int = 10) -> List[MemoryResult]:
-        """Get most recent memories."""
+    def get_recent(
+        self, limit: int = 10, entity_id: Optional[str] = None, project: str = ""
+    ) -> List[MemoryResult]:
+        """Get most recent memories (hard scopes as in :meth:`get_by_type`)."""
+        scope_conds, scope_params = _scope_sql(project, entity_id)
+        scope_sql = "".join(f" AND {c}" for c in scope_conds)
         rows = self._conn.execute(
             f"""SELECT node_id, content, metadata, created_at,
                       access_count, last_accessed, ttl_seconds
-               FROM memories WHERE {_ACTIVE_STATUS_SQL}
+               FROM memories WHERE {_ACTIVE_STATUS_SQL}{scope_sql}
                ORDER BY created_at DESC LIMIT ?""",
-            (limit,),
+            (*scope_params, limit),
         ).fetchall()
         return [self._row_to_result(row) for row in rows]
 

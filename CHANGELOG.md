@@ -101,6 +101,22 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   and PRs can't tell a later agent.
 
 ### Fixed
+- **`cairn_query` leaked other projects' memories.** `project` only added the
+  project's name to the search text, and `entity_id` matched
+  `entity_id = ? OR entity_id IS NULL`, so the memories stored without an
+  entity (any project's) matched every entity-scoped query. On the live
+  store, 33 of 35 results from `project="mxt", entity_id="mxt"` belonged to
+  other projects. Both are now hard filters in every mode (semantic, unified,
+  phrase, regex, browse, timeline): `project` (a slug, or a path reduced to its
+  repository's slug; case-insensitive) matches only memories stored under that
+  project, `entity_id` only memories with exactly that entity, and a memory
+  without a project or entity never matches a query that names one. Each
+  retrieval channel (vector, full-text, temporal, entity-match, graph
+  expansion) applies them before its own candidate limit, so a project that
+  holds a small share of the store still gets a full result list. The
+  "Active Constraints" and "User Preferences" blocks follow the same filter.
+  Queries without `project` or `entity_id` are unchanged; `cairn_context_packet`
+  with an `entity_id` no longer admits memories that have none.
 - **Query ranking.** The top 20 fused candidates are now ordered by raw
   cosine plus 0.01 × the cross-encoder logit (`CAIRN_CE_MODE=relevance`, the
   new default; `hybrid` remains selectable), with feedback, priority, decay

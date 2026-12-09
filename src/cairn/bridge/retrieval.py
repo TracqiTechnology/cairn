@@ -11,6 +11,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 import cairn.bridge as _bridge
+from cairn.project_scope import scope_filter, scope_kwargs
 
 logger = logging.getLogger("cairn.bridge.retrieval")
 
@@ -129,10 +130,19 @@ def get_memory(memory_id: str, include_related: bool = True) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def timeline(days: int = 7, limit_per_day: int = 10) -> str:
-    """Show memory timeline grouped by day."""
+def timeline(
+    days: int = 7,
+    limit_per_day: int = 10,
+    project: Optional[str] = None,
+    entity_id: Optional[str] = None,
+) -> str:
+    """Show memory timeline grouped by day.
+
+    ``project`` / ``entity_id`` limit it to that project's / entity's memories
+    (same matching as :func:`cairn.bridge.query`).
+    """
     db = _bridge._get_store()
-    data = db.get_timeline(days=days, limit_per_day=limit_per_day)
+    data = db.get_timeline(days=days, limit_per_day=limit_per_day, **scope_kwargs(project, entity_id))
     if not data:
         return f"No memories in the last {days} days."
     total = sum(len(v) for v in data.values())
@@ -239,10 +249,12 @@ def phrase_search(
     event_type: Optional[str] = None,
     project: Optional[str] = None,
     case_sensitive: bool = False,
+    entity_id: Optional[str] = None,
 ) -> str:
-    """Search memories for exact phrase matches using FTS5.
+    """Search memories for exact phrase matches.
 
-    Returns formatted markdown string.
+    ``project`` and ``entity_id`` are hard filters (same matching as
+    :func:`cairn.bridge.query`). Returns formatted markdown string.
     """
     db = _bridge._get_store()
     try:
@@ -251,7 +263,8 @@ def phrase_search(
             limit=limit,
             event_type=event_type,
             case_sensitive=case_sensitive,
-            project_path=project or "",
+            project_path=scope_filter(project),
+            entity_id=entity_id,
         )
 
         output = f"# Phrase Search Results ({len(results)})\n\n"
@@ -286,11 +299,13 @@ def regex_search(
     event_type: Optional[str] = None,
     project: Optional[str] = None,
     case_sensitive: bool = False,
+    entity_id: Optional[str] = None,
 ) -> str:
     """Regex search over memory content (newest first).
 
-    Returns formatted markdown. ValueError (bad pattern) propagates so the
-    handler can surface the message verbatim.
+    ``project`` and ``entity_id`` are hard filters (same matching as
+    :func:`cairn.bridge.query`). Returns formatted markdown. ValueError (bad
+    pattern) propagates so the handler can surface the message verbatim.
     """
     db = _bridge._get_store()
     results = db.regex_search(
@@ -298,7 +313,8 @@ def regex_search(
         limit=limit,
         event_type=event_type,
         case_sensitive=case_sensitive,
-        project_path=project or "",
+        project_path=scope_filter(project),
+        entity_id=entity_id,
     )
 
     output = f"# Regex Search Results ({len(results)})\n\n"

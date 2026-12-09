@@ -17,6 +17,7 @@ from cairn.paths import cairn_home
 from typing import Any, Dict
 
 from cairn.memory_format import summary_of
+from cairn.project_scope import scope_kwargs
 
 logger = logging.getLogger("cairn.server.handlers")
 
@@ -453,6 +454,12 @@ async def handle_cairn_query(arguments: dict) -> dict:
         return _query_by_ids(arguments["ids"])
     mode = arguments.get("mode", "semantic")
 
+    # entity_id is a hard filter. One that fails validation can match no stored
+    # memory (store() applies the same check), so dropping it would widen the
+    # query to every entity instead of narrowing it.
+    if arguments.get("entity_id") and _validate_entity_id(arguments["entity_id"]) is None:
+        return mcp_error("entity_id may contain only letters, digits, '-', '_' and '.'")
+
     # Timeline mode — delegate to handle_cairn_timeline
     if mode == "timeline":
         return await handle_cairn_timeline(arguments)
@@ -503,6 +510,7 @@ async def handle_cairn_query(arguments: dict) -> dict:
                 event_type=event_type,
                 project=project,
                 case_sensitive=case_sensitive,
+                entity_id=_validate_entity_id(arguments.get("entity_id")),
             )
             return mcp_response(result)
         except Exception as e:
@@ -521,6 +529,7 @@ async def handle_cairn_query(arguments: dict) -> dict:
                 event_type=arguments.get("event_type"),
                 project=arguments.get("project"),
                 case_sensitive=arguments.get("case_sensitive", False),
+                entity_id=_validate_entity_id(arguments.get("entity_id")),
             )
             return mcp_response(result)
         except ValueError as e:
@@ -626,6 +635,8 @@ async def handle_cairn_browse(arguments: dict) -> dict:
     """Browse memories by type, session, or most recent."""
     browse_by = arguments.get("browse_by", "recent")
     limit = _clamp_int(arguments.get("limit", 20), default=20, max_val=200)
+    # project / entity_id are hard filters here as in the other modes.
+    scope = scope_kwargs(arguments.get("project"), _validate_entity_id(arguments.get("entity_id")))
 
     try:
         from cairn.bridge import _get_store
@@ -636,16 +647,16 @@ async def handle_cairn_browse(arguments: dict) -> dict:
             event_type = arguments.get("event_type")
             if not event_type:
                 return mcp_error("event_type is required when browse_by='type'")
-            results = db.get_by_type(event_type, limit=limit)
+            results = db.get_by_type(event_type, limit=limit, **scope)
             title = f"Memories of type '{event_type}'"
         elif browse_by == "session":
             session_id = _validate_session_id(arguments.get("session_id"))
             if not session_id:
                 return mcp_error("session_id is required when browse_by='session'")
-            results = db.get_by_session(session_id, limit=limit)
+            results = db.get_by_session(session_id, limit=limit, **scope)
             title = f"Memories from session '{session_id[:16]}...'"
         else:  # recent
-            results = db.get_recent(limit=limit)
+            results = db.get_recent(limit=limit, **scope)
             title = "Most recent memories"
 
         if not results:
@@ -1233,7 +1244,12 @@ async def handle_cairn_timeline(arguments: dict) -> dict:
     try:
         from cairn.bridge import timeline
 
-        result = timeline(days=days, limit_per_day=limit_per_day)
+        result = timeline(
+            days=days,
+            limit_per_day=limit_per_day,
+            project=arguments.get("project"),
+            entity_id=_validate_entity_id(arguments.get("entity_id")),
+        )
         return mcp_response(result)
     except Exception as e:
         logger.error("cairn_timeline failed: %s", e, exc_info=True)
