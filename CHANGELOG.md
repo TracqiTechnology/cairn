@@ -114,7 +114,9 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   retrieval channel (vector, full-text, temporal, entity-match, graph
   expansion) applies them before its own candidate limit, so a project that
   holds a small share of the store still gets a full result list. The
-  "Active Constraints" and "User Preferences" blocks follow the same filter.
+  "Active Constraints" block follows the same filter; the "User Preferences"
+  block is scoped by `entity_id` alone, because preferences are about the
+  person and not a repository.
   Queries without `project` or `entity_id` are unchanged; `cairn_context_packet`
   with an `entity_id` no longer admits memories that have none.
 - **Query ranking.** The top 20 fused candidates are now ordered by raw

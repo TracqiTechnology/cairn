@@ -176,13 +176,13 @@ class TestSemanticDefaultMode:
         text = _text(_query({"query": QUERY, "project": "/Users/ops/Projects/mxt", "limit": 10}))
         _assert_only(corpus, text, MXT)
 
-    def test_other_projects_constraints_and_preferences_are_not_injected(self, corpus):
-        """The 'Active Constraints' and 'User Preferences' blocks are part of the answer."""
+    def test_other_projects_constraints_are_not_injected(self, corpus):
+        """The 'Active Constraints' block is part of the answer, so it is scoped like it."""
         text = _text(_query({
             "query": "how should the release pipeline sign and deploy", "project": "mxt", "limit": 10,
         }))
         found = _names(corpus, _ids(text))
-        assert not found & {"billfold_constraint", "billfold_preference"}, text
+        assert "billfold_constraint" not in found, text
 
     def test_scoped_query_is_not_served_from_the_unscoped_cache(self, corpus):
         unscoped = _names(corpus, _ids(_text(_query({"query": QUERY, "limit": 10}))))
@@ -208,6 +208,72 @@ class TestSemanticDefaultMode:
         found = _names(corpus, _ids(_text(_query({"query": QUERY, "limit": 25}))))
         assert {"billfold_decision", "pitwall_no_entity", "unscoped"} & found
         assert MXT & found
+
+
+class TestInjectedPreferences:
+    """Preferences are about the person, not a repository: the 'User Preferences'
+    block is scoped by entity_id only, so an operator's preference recorded in
+    repo B reaches a session in repo A, while a crew session's entity keeps the
+    operator's preferences (entity ``personal``) out."""
+
+    PREF_QUERY = "how should the release pipeline sign and deploy"
+
+    @pytest.fixture
+    def prefs(self, db, corpus):
+        return {
+            # the operator's preference, recorded while working in another repo
+            "personal_other_repo": _add(
+                db, "Operator preference: always sign the release pipeline artifacts before the deploy "
+                    "and never skip the keystore check.",
+                "claude-code-config", "personal", event_type="user_preference"),
+            # another person/entity's preference
+            "tracqi_other_repo": _add(
+                db, "Tracqi preference: the release pipeline deploy should wait for the signing job "
+                    "and the keystore rotation.",
+                "billfold-backend", "tracqi", event_type="user_preference"),
+            # a preference with no entity at all
+            "no_entity": _add(
+                db, "Preference without an entity: the release pipeline should sign the keystore "
+                    "before the deploy.",
+                "pitwall", event_type="user_preference"),
+        }
+
+    def test_preference_from_another_project_with_the_same_entity_is_injected(self, prefs):
+        text = _text(_query({
+            "query": self.PREF_QUERY, "project": "mxt", "entity_id": "personal", "limit": 10,
+        }))
+        found = _ids(text)
+        assert prefs["personal_other_repo"] in found, text
+
+    def test_preference_under_another_entity_is_not_injected(self, prefs):
+        text = _text(_query({
+            "query": self.PREF_QUERY, "project": "mxt", "entity_id": "personal", "limit": 10,
+        }))
+        found = _ids(text)
+        assert prefs["tracqi_other_repo"] not in found, text
+        assert prefs["no_entity"] not in found, text
+
+    def test_a_crew_entity_does_not_receive_the_operators_preferences(self, prefs):
+        text = _text(_query({
+            "query": self.PREF_QUERY, "project": "mxt", "entity_id": "mxt", "limit": 10,
+        }))
+        found = _ids(text)
+        assert not found & set(prefs.values()), text
+
+    def test_structured_query_injects_by_entity_only(self, prefs):
+        from cairn.bridge import query_structured
+
+        got = {r["id"] for r in query_structured(
+            self.PREF_QUERY, limit=10, project="mxt", entity_id="personal")}
+        assert prefs["personal_other_repo"] in got
+        assert not got & {prefs["tracqi_other_repo"], prefs["no_entity"]}
+
+    def test_other_projects_constraints_stay_scoped_by_project(self, corpus):
+        from cairn.bridge import query_structured
+
+        got = {r["id"] for r in query_structured(
+            self.PREF_QUERY, limit=10, project="mxt", entity_id="billfold-backend")}
+        assert corpus["billfold_constraint"] not in got
 
 
 class TestUnifiedMode:

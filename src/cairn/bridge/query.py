@@ -96,7 +96,8 @@ def query(
             case-insensitive). A memory without a project never matches. The
             name is also added to the search text, which only affects ranking.
         entity_id: Hard filter. Only memories whose entity_id is exactly this
-            are returned; a memory without an entity never matches.
+            are returned; a memory without an entity never matches. The
+            injected "User Preferences" block is scoped by entity_id alone.
         context_file: Current file being edited (for contextual re-ranking).
         context_tags: Current context tags like language, tools (for re-ranking boost).
         filter_tags: Hard filter -- only return memories containing ALL specified tags.
@@ -238,7 +239,9 @@ def query(
             except Exception as e:
                 logger.debug("Constraint injection failed: %s", e)
 
-        # Auto-inject relevant user preferences for preference-intent queries
+        # Auto-inject relevant user preferences for preference-intent queries.
+        # Preferences are about the person, not a repository: scoped by
+        # entity_id only, so one recorded in repo B reaches a session in repo A.
         _PREF_SIGNAL_WORDS = {
             "rule", "rules", "preference", "setting", "configured",
             "should", "allowed", "policy", "default", "location",
@@ -249,7 +252,7 @@ def query(
                 query_words_lower = {w.lower().rstrip("?.,!") for w in query_text.split() if len(w) > 1}
                 if query_words_lower & _PREF_SIGNAL_WORDS:
                     result_ids = {n.id for n in results}
-                    pref_nodes = db.get_by_type("user_preference", limit=20, **scope_kwargs(project, entity_id))
+                    pref_nodes = db.get_by_type("user_preference", limit=20, **scope_kwargs(None, entity_id))
                     matching_prefs = []
                     if pref_nodes:
                         query_words = {w.lower() for w in query_text.split() if len(w) > 2}
@@ -414,6 +417,7 @@ def query_structured(
                 logger.debug("Constraint injection failed (structured): %s", e)
 
         # Auto-inject relevant user preferences for preference-intent queries
+        # (scoped by entity_id only, as in query())
         _PREF_SIGNAL_WORDS_S = {
             "rule", "rules", "preference", "setting", "configured",
             "should", "allowed", "policy", "default", "location",
@@ -424,7 +428,7 @@ def query_structured(
                 query_words_lower = {w.lower().rstrip("?.,!") for w in query_text.split() if len(w) > 1}
                 if query_words_lower & _PREF_SIGNAL_WORDS_S:
                     result_ids = {node.id for node in results}
-                    pref_nodes = db.get_by_type("user_preference", limit=20, **scope_kwargs(project, entity_id))
+                    pref_nodes = db.get_by_type("user_preference", limit=20, **scope_kwargs(None, entity_id))
                     if pref_nodes:
                         query_words = {w.lower() for w in query_text.split() if len(w) > 2}
                         injected = 0
