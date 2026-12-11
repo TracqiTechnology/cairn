@@ -101,6 +101,15 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   and PRs can't tell a later agent.
 
 ### Fixed
+- **Decisions and lessons stored under a checkout path were invisible to every
+  scoped query.** `cairn_store(project="/path/to/MxT")` stored the slug, then
+  `auto_capture` rewrote the row (observation compression, for decisions,
+  lessons, constraints, preferences, error patterns and advisor insights of 150+
+  characters) through `update_node`, which copied the raw `metadata.project`
+  into the `project` column. `update_node` now resolves the project like
+  `store` does, so no write can leave a path in `project`. `cairn rekey-projects`
+  repairs rows written before the fix: dry run unless `--apply`, one line per row
+  (old -> new), idempotent; a path that names no project becomes NULL.
 - **`cairn_query` leaked other projects' memories.** `project` only added the
   project's name to the search text, and `entity_id` matched
   `entity_id = ? OR entity_id IS NULL`, so the memories stored without an

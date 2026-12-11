@@ -1346,6 +1346,39 @@ def cmd_cleanup(args):
     print("  Archived memories are logged to forgetting_log with reason cleanup:<rule>.")
 
 
+def cmd_rekey_projects(args):
+    """Re-key memories stored under a filesystem path to the project slug (dry run unless --apply)."""
+    import sqlite3
+
+    from cairn.paths import db_path
+    from cairn.rekey_projects import apply_rekey, plan_rekey
+
+    path = Path(getattr(args, "db", None) or db_path()).expanduser()
+    if not path.exists():
+        print(f"  ERROR: database not found: {path}")
+        sys.exit(1)
+    apply = bool(getattr(args, "apply", False))
+    if apply:
+        conn = sqlite3.connect(str(path), timeout=30)
+    else:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+    try:
+        plan = plan_rekey(conn)
+        print(f"Cairn rekey-projects ({'applying' if apply else 'dry run; pass --apply to change the store'})")
+        for row in plan:
+            print(f"  {row['node_id']}  {row['event_type'] or '-':<16}  {row['created_at'][:19]}  "
+                  f"{row['old']} -> {row['new'] or '(none)'}")
+        if not plan:
+            print("  Nothing to re-key: no memory has a path-valued project.")
+            return
+        if not apply:
+            print(f"  {len(plan)} memories would be re-keyed. Run `cairn backup` first, then pass --apply.")
+            return
+        print(f"  Re-keyed {apply_rekey(conn, plan)} memories.")
+    finally:
+        conn.close()
+
+
 def cmd_compile(args):
     """Print, or with --write install, a project's rules file."""
     from cairn.bridge import _get_store
@@ -3246,6 +3279,12 @@ def main():
         "cleanup", help="Archive automatic-capture noise; backfill summaries and file paths (dry run by default)")
     cleanup_parser.add_argument("--apply", action="store_true", help="Change the store (default: report only)")
 
+    rekey_parser = subparsers.add_parser(
+        "rekey-projects",
+        help="Re-key memories stored under a filesystem path to the project slug (dry run by default)")
+    rekey_parser.add_argument("--apply", action="store_true", help="Change the store (default: report only)")
+    rekey_parser.add_argument("--db", default=None, help="Database file (default: $CAIRN_HOME/cairn.db)")
+
     compile_parser = subparsers.add_parser(
         "compile", help="Write a project's durable memories to .claude/cairn-rules.md (dry run by default)")
     compile_parser.add_argument("--repo", default=".", help="Repository to write into (default: current directory)")
@@ -3429,6 +3468,7 @@ def main():
         "migrate-db": cmd_migrate_db,
         "reingest": cmd_reingest,
         "cleanup": cmd_cleanup,
+        "rekey-projects": cmd_rekey_projects,
         "compile": cmd_compile,
         "consolidate": cmd_consolidate,
         "rollup": cmd_rollup,
