@@ -629,6 +629,7 @@ class StoreMixin:
             # The caller's metadata may still hold the raw path it was given
             # (auto_capture rewrites a row with the metadata it passed to store()).
             metadata = dict(metadata)
+            project_given = bool(metadata.get("project"))
             _canonical_project(metadata)
             sets.append("metadata = ?")
             params.append(json.dumps(metadata))
@@ -637,8 +638,11 @@ class StoreMixin:
             params.append(metadata.get("event_type") or metadata.get("type"))
             sets.append("session_id = ?")
             params.append(metadata.get("session_id"))
-            sets.append("project = ?")
-            params.append(metadata.get("project"))
+            # Only a project the caller passes changes the column: a row that took
+            # the working directory's project in store() has none in its metadata.
+            if project_given:
+                sets.append("project = ?")
+                params.append(metadata.get("project"))
         if access_count is not None:
             sets.append("access_count = ?")
             params.append(access_count)

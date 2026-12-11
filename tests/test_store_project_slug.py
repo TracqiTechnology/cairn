@@ -22,6 +22,7 @@ from cairn.server.handlers import (
     handle_cairn_checkpoint,
     handle_cairn_query,
     handle_cairn_remind,
+    handle_cairn_resume_task,
     handle_cairn_store,
 )
 from cairn.sqlite_store import SQLiteStore
@@ -225,3 +226,77 @@ def test_update_node_keeps_a_slug_unchanged(tmp_cairn_dir):
         assert _project_of(store, node_id) == ("billfold-web", "billfold-web")
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# update_node keeps the stored project when it is not given one
+# ---------------------------------------------------------------------------
+
+def test_cwd_fallback_project_survives_auto_capture(db, checkouts, monkeypatch):
+    """An unscoped store takes the working directory's project. The rewrite that
+    follows (observation compression) carries metadata without a ``project`` and
+    used to null the column."""
+    from cairn.bridge import auto_capture
+
+    main, _ = checkouts
+    monkeypatch.chdir(main)
+    result = auto_capture(content=RULING, event_type="decision")
+    node_id = _ID.search(result).group(0)
+    assert _project_of(db, node_id)[0] == "mxt"
+
+
+def test_update_node_without_a_project_keeps_the_stored_one(db):
+    node_id = db.store(content=RULING, metadata={"event_type": "decision", "project": "mxt"})
+    meta = dict(db.get_node(node_id).metadata)
+    meta.pop("project", None)
+    meta["conflict_flags"] = [{"reason": "x", "confidence": 0.5}]
+    assert db.update_node(node_id, metadata=meta)
+    assert _project_of(db, node_id)[0] == "mxt"
+
+
+def test_update_node_with_a_project_changes_the_stored_one(db, checkouts):
+    main, _ = checkouts
+    node_id = db.store(content=RULING, metadata={"event_type": "decision", "project": "billfold-web"})
+    db.update_node(node_id, metadata={"event_type": "decision", "project": str(main)})
+    assert _project_of(db, node_id) == ("mxt", "mxt")
+
+
+# ---------------------------------------------------------------------------
+# cairn_checkpoint / cairn_resume_task compare projects by identity, not by string
+# ---------------------------------------------------------------------------
+
+async def test_checkpoint_numbering_counts_earlier_checkpoints_of_the_same_project(db, checkouts):
+    main, worktree = checkouts
+    first = await handle_cairn_checkpoint({
+        "task_title": "Rotate the signing keystore", "project": str(main),
+        "progress": "generated the new keystore and stored it in the vault",
+    })
+    assert "Checkpoint #1" in _text(first), _text(first)
+    second = await handle_cairn_checkpoint({
+        "task_title": "Rotate the signing keystore", "project": str(worktree),
+        "progress": "CI secrets updated, beta lane verified against the new signing identity",
+    })
+    assert "Checkpoint #2" in _text(second), _text(second)
+    third = await handle_cairn_checkpoint({
+        "task_title": "Rotate the signing keystore", "project": "mxt",
+        "progress": "old keystore revoked and the rotation recorded in the runbook",
+    })
+    assert "Checkpoint #3" in _text(third), _text(third)
+
+
+async def test_resume_task_with_a_path_returns_that_projects_checkpoint(db, checkouts):
+    main, worktree = checkouts
+    await handle_cairn_checkpoint({
+        "task_title": "Rotate the signing keystore", "project": str(main),
+        "progress": "MXTMARKER generated the new keystore and stored it in the vault",
+    })
+    await handle_cairn_checkpoint({
+        "task_title": "Rotate the signing keystore", "project": "billfold-web",
+        "progress": "BILLFOLDMARKER web release pipeline waits on the same keystore rotation",
+    })
+    resumed = await handle_cairn_resume_task({
+        "task_title": "Rotate the signing keystore", "project": str(worktree), "limit": 1,
+    })
+    text = _text(resumed)
+    assert "MXTMARKER" in text, text
+    assert "BILLFOLDMARKER" not in text, text

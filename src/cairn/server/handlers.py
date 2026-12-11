@@ -17,7 +17,7 @@ from cairn.paths import cairn_home
 from typing import Any, Dict
 
 from cairn.memory_format import summary_of
-from cairn.project_scope import scope_kwargs
+from cairn.project_scope import same_project, scope_kwargs
 
 logger = logging.getLogger("cairn.server.handlers")
 
@@ -1494,7 +1494,7 @@ async def handle_cairn_checkpoint(arguments: dict) -> dict:
             event_type="checkpoint",
         )
         if project:
-            existing = [e for e in existing if (e.get("metadata") or {}).get("project") == project]
+            existing = [e for e in existing if same_project((e.get("metadata") or {}).get("project"), project)]
         checkpoint_num = len(existing) + 1
     except Exception as e:
         logger.debug("Checkpoint numbering failed: %s", e)
@@ -1549,7 +1549,7 @@ async def handle_cairn_resume_task(arguments: dict) -> dict:
 
         # Post-filter by project if specified (metadata match, not query dilution)
         if project:
-            filtered = [r for r in results if (r.get("metadata") or {}).get("project") == project]
+            filtered = [r for r in results if same_project((r.get("metadata") or {}).get("project"), project)]
             if filtered:
                 results = filtered
 

@@ -110,6 +110,11 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   `store` does, so no write can leave a path in `project`. `cairn rekey-projects`
   repairs rows written before the fix: dry run unless `--apply`, one line per row
   (old -> new), idempotent; a path that names no project becomes NULL.
+  `update_node` also no longer sets `project` to NULL when the metadata it is
+  given has none (a row that took the working directory's project lost it on
+  the next rewrite), and `cairn_checkpoint` / `cairn_resume_task` compare
+  projects through `project_scope`, so a path argument matches the stored slug
+  (checkpoint numbering and resume filtering).
 - **`cairn_query` leaked other projects' memories.** `project` only added the
   project's name to the search text, and `entity_id` matched
   `entity_id = ? OR entity_id IS NULL`, so the memories stored without an
