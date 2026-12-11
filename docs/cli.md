@@ -243,6 +243,24 @@ Back up `cairn.db` to `~/.cairn/backups/`. Keeps the last 5 backups.
 cairn backup
 ```
 
+### `cairn rekey-projects`
+
+Re-key memories whose `project` is a filesystem path (a bug in earlier versions stored the
+raw checkout path for decisions and lessons) to the project slug, so scoped queries find
+them. Dry run unless `--apply`; prints one line per memory (`old -> new`). A path that
+names no project (`/`, the home directory) becomes unscoped. Safe to run twice. Run
+`cairn backup` first.
+
+```bash
+cairn rekey-projects            # dry run
+cairn rekey-projects --apply
+```
+
+| Flag | Description |
+|------|-------------|
+| `--apply` | Change the store (default: report only) |
+| `--db PATH` | Database file (default: `$CAIRN_HOME/cairn.db`) |
+
 ---
 
 ## Export & Import

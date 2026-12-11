@@ -107,6 +107,23 @@ def may_supersede(new: Dict[str, Any], old: Dict[str, Any], similarity: float) -
 _VALID_STATUSES = frozenset({"active", "superseded", "speculative", "archived"})
 
 
+def _canonical_project(meta: Dict[str, Any]) -> None:
+    """Rewrite ``meta["project"]`` to its slug in place (dropped when it names no project).
+
+    Project identity is a slug, never a raw path (:mod:`cairn.project_scope`): a
+    path-valued project cannot match slug-scoped retrieval, and worktree paths
+    must roll up to their repository. Every write that takes a project
+    (``store`` and ``update_node``) goes through here, so no caller can put a
+    path in the ``project`` column.
+    """
+    if meta.get("project"):
+        slug = resolve_project(str(meta["project"]))
+        if slug:
+            meta["project"] = slug
+        else:
+            meta.pop("project", None)
+
+
 class StoreMixin:
     """CRUD operations for SQLiteStore — store, get, update, delete, batch."""
 
@@ -158,15 +175,7 @@ class StoreMixin:
             meta["sensitivity"] = sensitivity
         if session_id:
             meta["session_id"] = session_id
-        # Project identity is a slug, never a raw path (cairn.project_scope): a
-        # path-valued project cannot match slug-scoped retrieval, and worktree
-        # paths must roll up to their repository.
-        if meta.get("project"):
-            _slug = resolve_project(str(meta["project"]))
-            if _slug:
-                meta["project"] = _slug
-            else:
-                meta.pop("project", None)
+        _canonical_project(meta)
 
         # Auto-generate embedding if not provided (outside lock — CPU-bound)
         if embedding is None:
@@ -617,6 +626,11 @@ class StoreMixin:
                 except Exception as e:
                     logger.debug("update_node: re-embed failed: %s", e)
         if metadata is not None:
+            # The caller's metadata may still hold the raw path it was given
+            # (auto_capture rewrites a row with the metadata it passed to store()).
+            metadata = dict(metadata)
+            project_given = bool(metadata.get("project"))
+            _canonical_project(metadata)
             sets.append("metadata = ?")
             params.append(json.dumps(metadata))
             # Update denormalized columns
@@ -624,8 +638,11 @@ class StoreMixin:
             params.append(metadata.get("event_type") or metadata.get("type"))
             sets.append("session_id = ?")
             params.append(metadata.get("session_id"))
-            sets.append("project = ?")
-            params.append(metadata.get("project"))
+            # Only a project the caller passes changes the column: a row that took
+            # the working directory's project in store() has none in its metadata.
+            if project_given:
+                sets.append("project = ?")
+                params.append(metadata.get("project"))
         if access_count is not None:
             sets.append("access_count = ?")
             params.append(access_count)
