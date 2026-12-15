@@ -94,7 +94,7 @@ def seeded(tmp_cairn_dir, checkouts):
         }
         _force_path(store, ids["main"], str(main))
         _force_path(store, ids["worktree"], str(worktree))
-        _force_path(store, ids["gone"], "/Volumes/dev-storage/Developer/Worktrees/billfold-web")
+        _force_path(store, ids["gone"], "/work/Worktrees/billfold-web")
         _force_path(store, ids["root"], "/")
         _force_path(store, ids["meta_only"], str(main), column=False)
         with store._lock:
