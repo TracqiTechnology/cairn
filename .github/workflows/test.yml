@@ -27,6 +27,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+      - run: echo "throwaway deliberate failure" && exit 1
 
       # uv-managed python-build-standalone interpreters: setup-python's
       # recent macOS builds ship CPython without loadable-sqlite-extension
