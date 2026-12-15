@@ -2,135 +2,152 @@
 
 ## Overview
 
-Cairn stores memories as semantically embedded nodes in a graph, enabling cross-session recall for AI coding agents. Each memory has:
+Cairn stores memories in one local SQLite database, so every agent session on the machine reads and writes the same store. Each memory has:
 
-- **Event type**: `decision`, `lesson_learned`, `error_pattern`, `task_completion`, `session_summary`, `user_preference`, `checkpoint`
-- **Priority**: 1-5 (5 = highest). Auto-set from event type if omitted.
-- **Tags**: Auto-extracted from content for filtering and boost scoring.
-- **TTL**: Time-to-live varies by type (session summaries expire in 1 day; lessons and preferences are permanent).
-- **Entity scope**: Optionally scope memories to a corporate entity (e.g., `entity_id="acme"`).
+- **Event type**: `decision`, `lesson_learned`, `error_pattern`, `user_preference`, `constraint`, `task_completion`, `session_summary`, `advisor_insight`, or plain `memory`. The type sets the dedup threshold, search weight, decay rate and TTL.
+- **Summary**: one line, at most 280 characters, that stands alone. It is what later agents see in search results. Cairn derives one from the content if you omit it.
+- **Priority**: 1 to 5 (5 is highest). Set from the event type if omitted: `constraint`, `checkpoint` and `user_preference` are 5; `decision`, `lesson_learned` and `error_pattern` are 4; `task_completion` is 3; `session_summary` is 2.
+- **Project and session**: used to prefer the current project when searching.
+- **Paths**: repo-relative files the memory is about, so reading or editing one of those files surfaces it.
+- **Entity scope**: optional `entity_id` (for example `acme`). Queries that pass an `entity_id` match only memories with exactly that id, and memories without an entity never match.
 
-Memories are stored in SQLite with FTS5 full-text search and sqlite-vec vector embeddings (bge-small-en-v1.5, ONNX CPU-only). Retrieval blends semantic similarity (70%) with BM25 text search (30%), boosted by word overlap, tag matching, and feedback signals.
+A query runs over four channels (vector similarity, BM25 through FTS5, a time range, and tags and entities), fuses them with Reciprocal Rank Fusion, and reranks the top results with a local cross-encoder. The embedding model is `gte-modernbert-base`. See [architecture](../architecture.md#search-pipeline).
 
-Use memory when you need to persist decisions, capture lessons from debugging sessions, save task progress across context windows, or recall prior context before starting work.
+Use memory to persist what the repo and git history cannot tell a later agent: gotchas (symptom, cause, fix), contracts between repos or services, why a decision was made and what was rejected, environment facts, and user preferences.
 
 ## Quick Example
 
 ```
 # Store a decision
-cairn_store(content="Use PostgreSQL for the analytics service — need window functions and JSONB", event_type="decision")
+cairn_store(
+    content="Use PostgreSQL for the analytics service: need window functions and JSONB",
+    summary="Analytics service uses PostgreSQL for window functions and JSONB",
+    event_type="decision",
+)
 
 # Query later
 cairn_query(query="database choice for analytics")
 
-# User says "remember this"
-cairn_remember(text="Deploy window is Tuesdays 2-4pm PST")
+# Fetch the full text of a result by id
+cairn_query(ids=["<id from the result>"])
 ```
 
-## Tools Reference
+## Tools
 
-| Tool | Purpose |
-|------|---------|
-| `cairn_remember` | Store permanent memory (use when user says "remember this") |
-| `cairn_store` | Store typed memory with event_type, priority, entity_id, metadata |
-| `cairn_query` | Semantic search with filters (entity_id, event_type, filter_tags, temporal_range, context_file, context_tags) |
-| `cairn_phrase_search` | Exact substring/phrase match via FTS5 (case-insensitive by default) |
-| `cairn_lessons` | Cross-session/project lessons ranked by verification count and access frequency |
-| `cairn_similar` | Find memories similar to a given memory ID |
-| `cairn_traverse` | Walk the relationship graph from a memory (1-5 hops, min_weight filter) |
-| `cairn_timeline` | View memories grouped by day (configurable lookback and limit per day) |
-| `cairn_checkpoint` | Save task state: plan, progress, files touched, decisions, key context, next steps |
-| `cairn_resume_task` | Resume a checkpointed task with full/summary/minimal verbosity |
-| `cairn_compact` | Cluster similar memories and create summary nodes (Jaccard similarity threshold) |
-| `cairn_consolidate` | Prune stale zero-access memories, cap session summaries, clean orphaned edges |
-| `cairn_feedback` | Rate a memory as helpful, unhelpful, or outdated (affects future retrieval scoring) |
-| `cairn_delete_memory` | Delete a specific memory by ID |
-| `cairn_edit_memory` | Edit the content of a specific memory by ID |
-| `cairn_type_stats` | Memory counts grouped by event type |
-| `cairn_session_stats` | Memory counts grouped by session (top 20) |
-| `cairn_welcome` | Session briefing with recent relevant memories and user profile |
-| `cairn_health` | Detailed health check: memory usage, node counts, cache stats, warnings |
-| `cairn_backup` | Export or import memories for backup/restore |
-| `cairn_list_preferences` | List all stored user preferences |
-| `cairn_save_profile` | Save or update user profile (name, timezone, role, preferences) |
-| `cairn_profile` | Show the user profile built from memory patterns |
-| `cairn_clear_session` | Clear all memories for a specific session |
+The server defines 15 tools and lists six of them by default; the rest are reached through `cairn_call`. The [MCP tools reference](../reference/mcp-tools.md) has every parameter.
+
+| Tool | Use it to |
+|------|-----------|
+| `cairn_store` | Store a memory (or a batch with `items`) |
+| `cairn_query` | Search (`mode`: `semantic`, `phrase`, `regex`, `timeline`, `browse`, `unified`) or fetch by `ids` |
+| `cairn_memory` | Act on one memory by id: `get`, `edit`, `delete`, `feedback`, `similar`, `traverse`, `link`, `flagged`, `check_contradictions`, `supersede` |
+| `cairn_welcome`, `cairn_protocol` | Open a session: briefing, then operating rules |
+| `cairn_checkpoint`, `cairn_resume_task` | Save and restore task state across sessions |
+| `cairn_profile` | Read or update the user profile, or list preferences |
+| `cairn_remind` | Set, list or dismiss time-based reminders |
+| `cairn_maintain` | Health, consolidation, compaction, backup and restore, constraints |
+| `cairn_stats` | Type and session counts, digest, forgetting log, diagnostics |
+| `cairn_reflect` | Contradictions, how understanding changed, stale memories |
 
 ## Common Workflows
 
 ### Storing Memories
 
-There are three ways memories enter the system:
+Memories enter the system three ways.
 
-**1. Explicit remember** --- when the user says "remember this":
+**1. Explicit store.** When the user says "remember this", store a `user_preference`:
 ```
-cairn_remember(text="The staging environment uses port 8443")
+cairn_store(content="Deploy window is Tuesdays 2-4pm PST", event_type="user_preference")
 ```
 
-**2. Typed store** --- for structured capture with metadata:
+**2. Typed store with metadata.** For structured capture:
 ```
 cairn_store(
-    content="Switched from REST to gRPC for inter-service calls — 3x latency improvement",
+    content="Switched from REST to gRPC for inter-service calls: 3x latency improvement",
+    summary="Inter-service calls use gRPC (3x lower latency than REST)",
     event_type="decision",
     priority=4,
-    entity_id="acme"
+    paths=["services/billing/client.py"],
+    entity_id="acme",
 )
 ```
 
-**3. Auto-capture** --- hooks detect decisions and lessons in conversation and store them automatically via the `UserPromptSubmit` hook. No manual action needed.
+**3. Auto-capture.** Hooks capture failed commands as error patterns, decisions stated in prompts, and end-of-session summaries. No manual action is needed. Restated facts are deduplicated, and a close variant has its new sentences appended to the existing memory.
 
 ### Querying Memories
 
-**Semantic search** --- finds conceptually related memories:
+**Semantic search** finds conceptually related memories:
 ```
 cairn_query(query="authentication flow for mobile app")
 ```
 
-**Filtered search** --- narrow by type, tags, entity, or time:
+**Filtered search** narrows by type, tags, entity or time:
 ```
 cairn_query(
     query="database migration",
     event_type="decision",
     filter_tags=["postgres"],
     entity_id="acme",
-    temporal_range=["2026-01-01", "2026-02-01"]
+    temporal_range=["2026-01-01", "2026-02-01"],
 )
 ```
 
-**Context-aware search** --- boost results relevant to what you are editing:
+**Context-aware search** boosts results relevant to what you are editing:
 ```
 cairn_query(
     query="error handling patterns",
     context_file="src/api/handler.py",
-    context_tags=["python", "fastapi"]
+    context_tags=["python", "fastapi"],
 )
 ```
 
-**Exact phrase search** --- for specific strings, error messages, or known terms:
+**Exact phrase search** is for specific strings, error messages and identifiers:
 ```
-cairn_phrase_search(phrase="ECONNREFUSED", event_type="error_pattern")
+cairn_query(query="ECONNREFUSED", mode="phrase", event_type="error_pattern")
 ```
 
-**Cross-session lessons** --- ranked by how often they have been verified:
+**Timeline and browse** show what was captured recently:
 ```
-cairn_lessons(task="setting up CI pipeline", limit=5, cross_project=True)
+cairn_query(mode="timeline", days=7, limit_per_day=10)
+cairn_query(mode="browse", browse_by="type")
 ```
+
+Results are one-line summaries with ids. Pass the ids back as `cairn_query(ids=[...])`, or call `cairn_memory(action="get", memory_id=...)`, for the full text.
+
+### Working on One Memory
+
+```
+cairn_memory(action="feedback", memory_id="<id>", rating="helpful")
+cairn_memory(action="feedback", memory_id="<id>", rating="outdated", reason="We switched to Redis")
+cairn_memory(action="similar", memory_id="<id>", limit=5)
+cairn_memory(action="traverse", memory_id="<id>", max_hops=2, min_weight=0.3)
+cairn_memory(action="link", memory_id="<id>", target_id="<other id>", edge_type="related")
+cairn_memory(action="supersede", memory_id="<old id>", reason="Replaced by the Redis decision")
+```
+
+Feedback affects retrieval scoring: `helpful` raises a memory, `unhelpful` and `outdated` dampen it. `edge_type` for `link` is one of `related`, `contradicts`, `supersedes` or `evolves`.
 
 ### Memory Types and TTLs
 
-| Event Type | Default TTL | Priority | Use Case |
-|------------|-------------|----------|----------|
-| `session_summary` | 1 day | 2 | Auto-generated session recaps |
-| `task_completion` | 7 days | 3 | Completed task records |
-| `checkpoint` | 7 days | 5 | Context virtualization snapshots |
-| `error_pattern` | 30 days | 3 | Recurring error signatures |
-| `decision` | Permanent | 4 | Architectural and technical decisions |
-| `lesson_learned` | Permanent | 4 | Debugging insights and best practices |
-| `user_preference` | Permanent | 5 | User preferences and conventions |
+`EVENT_TYPE_TTL` in `src/cairn/types.py` maps event types to a TTL.
 
-### Context Virtualization
+| Event Type | TTL | Default priority |
+|------------|-----|------------------|
+| `session_summary` | 90 days | 2 |
+| `task_completion` | 90 days | 3 |
+| `checkpoint` | 7 days | 5 |
+| `decision` | permanent | 4 |
+| `lesson_learned` | permanent | 4 |
+| `error_pattern` | permanent | 4 |
+| `user_preference` | permanent | 5 |
+| `constraint` | permanent | 5 |
+| `advisor_insight` | permanent | 3 |
 
-When the context window is getting full (>70% capacity), checkpoint your work:
+Separately, strength decays exponentially with a per-type half-life, and access slows decay. Decisions, preferences, constraints and error patterns do not decay. A memory below the strength floor with no access history is superseded, and the removal is written to the forgetting log (`cairn_stats` with `action="forgetting_log"`).
+
+### Checkpoint and Resume
+
+When the context window is getting full, or at a milestone, checkpoint your work:
 
 ```
 cairn_checkpoint(
@@ -139,8 +156,8 @@ cairn_checkpoint(
     progress="Completed users and orders endpoints. Auth endpoints remain.",
     files_touched={"src/api/users.py": "Migrated to v2 schema", "src/api/orders.py": "Migrated to v2 schema"},
     decisions=["Keep backward compat for v1 until March", "Use Pydantic v2 model_validator"],
-    key_context="V2 schema uses camelCase keys. Auth endpoints depend on the new JWT middleware in src/middleware/auth.py.",
-    next_steps="Migrate src/api/auth.py and src/api/billing.py, then update integration tests."
+    key_context="V2 schema uses camelCase keys. Auth endpoints depend on the new JWT middleware.",
+    next_steps="Migrate src/api/auth.py and src/api/billing.py, then update integration tests.",
 )
 ```
 
@@ -150,62 +167,38 @@ In a new session, resume where you left off:
 cairn_resume_task(task_title="API redesign", verbosity="full")
 ```
 
-Verbosity levels:
-- `full` --- plan + progress + files + decisions + key context + next steps
-- `summary` --- plan + progress + next steps
-- `minimal` --- just next steps
-
-### Graph Traversal
-
-Memories form a graph through automatic relationship edges. Traverse to discover related context:
-
-```
-cairn_traverse(memory_id="mem_abc123", max_hops=2, min_weight=0.3)
-```
-
-Find memories similar to a known one:
-
-```
-cairn_similar(memory_id="mem_abc123", limit=5)
-```
+`verbosity` is `full` (the default), `summary` or `minimal`.
 
 ### Maintenance
 
-**Consolidate** --- prune stale memories and clean up (run weekly, auto-triggered by hooks):
+`cairn_maintain` takes an `action`. Long-running actions (`consolidate`, `compact`, `backup`, `restore`, `discover_connections`, `synthesize_insights`, `backfill_embeddings`) return a `job_id` and run in the background; poll with `action="job_status"`, or pass `wait=true` to block.
+
 ```
-cairn_consolidate(prune_days=30, max_summaries=50)
+cairn_maintain(action="health")
+cairn_maintain(action="consolidate", prune_days=30, max_summaries=50)
+cairn_maintain(action="compact", event_type="lesson_learned", similarity_threshold=0.6, dry_run=True)
+cairn_maintain(action="backup", filepath="cairn-backup.json")
+cairn_maintain(action="job_status", job_id="<job id>")
 ```
 
-**Compact** --- cluster similar memories into summary nodes (run biweekly):
-```
-cairn_compact(event_type="lesson_learned", similarity_threshold=0.6, min_cluster_size=3)
-```
+Cairn also runs consolidation, compaction, backup and a health check on a schedule; see [configuration](../getting-started/configuration.md#auto-maintenance).
 
-Preview clusters without compacting:
-```
-cairn_compact(dry_run=True)
-```
+`cairn_stats` reports on the store:
 
-**Timeline** --- review what was captured recently:
 ```
-cairn_timeline(days=7, limit_per_day=10)
-```
-
-**Feedback** --- improve retrieval quality over time:
-```
-cairn_feedback(memory_id="mem_abc123", rating="helpful")
-cairn_feedback(memory_id="mem_xyz789", rating="outdated", reason="We switched to Redis")
+cairn_stats(action="types")
+cairn_stats(action="digest", days=7)
+cairn_stats(action="forgetting_log", limit=20)
 ```
 
 ## Tips
 
-- **Query before you work.** Run `cairn_query` at the start of non-trivial tasks to surface prior decisions, gotchas, and lessons. This prevents re-discovering known issues.
-- **Check Cairn on errors.** Before debugging from scratch, search for prior solutions with `cairn_phrase_search` on the error message.
-- **Let hooks do the work.** Auto-capture detects decisions and lessons in conversation. You do not need to manually store everything.
-- **Checkpoint early.** Do not wait until the context window is completely full. Checkpoint at major milestones or when you notice things slowing down.
-- **Use entity scoping.** If you work across multiple organizations or projects, scope memories with `entity_id` to keep contexts separate.
-- **Rate memories.** Using `cairn_feedback` with `helpful` or `unhelpful` directly affects future retrieval scoring. Marking memories `outdated` dampens them.
-- **Compact periodically.** If you accumulate many similar lessons (e.g., repeated debugging insights for the same system), `cairn_compact` clusters them into clean summaries.
-- **Phrase search for exact matches.** Semantic search is fuzzy by design. When you need an exact error message or specific identifier, use `cairn_phrase_search`.
-- **Temporal ranges narrow results.** If you know roughly when something happened, add `temporal_range` to your query to avoid pulling in old, irrelevant memories.
-- **Backup regularly.** `cairn_backup(filepath="~/cairn-backup.json")` exports everything. The auto-maintenance hooks back up weekly, but manual backups before risky operations are wise.
+- **Query before you work.** Run `cairn_query` at the start of non-trivial tasks to surface prior decisions, gotchas and lessons.
+- **Search for an error before debugging it.** Use `mode="phrase"` on the error message.
+- **Write the summary.** It is what later agents see; a good one means they rarely need the full text.
+- **Let hooks do the work.** Auto-capture covers failed commands, stated decisions and session summaries.
+- **Checkpoint early.** Do not wait until the context window is full.
+- **Scope with `entity_id` and `project`.** If you work across several organizations or projects, scope memories to keep contexts separate.
+- **Rate memories.** `cairn_memory` with `action="feedback"` directly affects future retrieval scoring.
+- **Narrow with `temporal_range`.** If you know roughly when something happened, add it to avoid old, irrelevant memories.
+- **Back up before risky operations.** `cairn_maintain(action="backup", ...)` or `cairn backup` writes a copy; the scheduled backup keeps the last five.

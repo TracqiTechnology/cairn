@@ -1,135 +1,54 @@
-# Secure Profile
+# Profile and Preferences
 
 ## Overview
 
-The Cairn secure profile stores sensitive personal data with AES-256 encryption using your macOS Keychain for key management. Data is encrypted before it touches SQLite and decrypted only on-device when you request it. Zero cloud exposure by default.
+Cairn keeps two things about the person it works for, and `cairn_profile` reads both:
 
-Install: `pip install cairn[encrypt]`
+- **The profile**: a free-form JSON object in `~/.cairn/profile.json`, for stable facts such as a name, working style or tooling defaults.
+- **Preferences**: memories of type `user_preference`. They are stored like any other memory, so they are searched, ranked and scoped the same way.
 
-Profiles support 7 categories and can be scoped to entities (e.g., store credentials for different organizations separately).
+The profile is plain JSON on disk. It is not encrypted and there is no per-field access control, so do not put credentials or personal identifiers in it.
 
-## Quick Example
-
-```
-# Store sensitive data
-cairn_profile_set(category="identity", field_name="passport_number", value="X12345678",
-    metadata={"issuing_country": "US", "expires": "2032-06"})
-
-# Retrieve and decrypt
-cairn_profile_get(category="identity", field_name="passport_number")
-# Returns: "X12345678" (decrypted on-device)
-
-# See what's stored without decrypting
-cairn_profile_list()
-# Returns: identity (3 fields), financial (2 fields), contacts (5 fields)
-
-# Search metadata (not encrypted values)
-cairn_profile_search(query="passport")
-```
-
-## Categories
-
-| Category | Example Fields |
-|----------|---------------|
-| `identity` | Full name, passport number, date of birth, national ID |
-| `medical` | Blood type, allergies, medications, emergency contact |
-| `financial` | Bank account numbers, tax IDs, crypto wallet addresses |
-| `personal` | Home address, phone numbers, personal email |
-| `professional` | Work email, employee ID, office address, credentials |
-| `contacts` | Key contacts with phone/email/relationship |
-| `legal` | Attorney info, power of attorney, will location |
-
-## Tools Reference
-
-| Tool | Purpose |
-|------|---------|
-| `cairn_profile_set` | Store an encrypted field in a category. Metadata (unencrypted) can be attached for search. |
-| `cairn_profile_get` | Decrypt and retrieve fields. Omit `field_name` to get all fields in a category. |
-| `cairn_profile_search` | Search metadata and field names (not encrypted values). Use to find fields, then `get` to decrypt. |
-| `cairn_profile_list` | List all categories with field counts. Shows what is stored without decrypting anything. |
-
-## Common Workflows
-
-### Store Sensitive Data
+## Reading the Profile
 
 ```
-cairn_profile_set(
-    category="financial",
-    field_name="bank_routing",
-    value="021000021",
-    metadata={"bank": "Chase", "account_type": "checking"}
-)
+cairn_profile()
 ```
 
-With entity scoping:
-```
-cairn_profile_set(
-    category="financial",
-    field_name="ein",
-    value="12-3456789",
-    entity_id="acme",
-    metadata={"type": "federal_ein"}
-)
-```
+Returns the contents of `profile.json`. Up to 20 recent `user_preference` memories are added under `preferences_from_memory`. If nothing is stored yet, the reply says so.
 
-### Retrieve Everything in a Category
+## Updating the Profile
 
 ```
-cairn_profile_get(category="identity")
-# Returns all identity fields, decrypted
+cairn_profile(action="update", update={"name": "Sam", "editor": "neovim", "review_style": "terse"})
 ```
 
-### Search Before Retrieving
+The `update` object is merged into the existing profile: keys you pass overwrite the same keys, and every other key is kept. Nested objects are replaced whole, not merged. `action="update"` needs an `update` object. The file is written atomically.
+
+## Listing Preferences
 
 ```
-cairn_profile_search(query="bank")
-# Returns: financial/bank_routing (metadata: bank=Chase)
-
-cairn_profile_get(category="financial", field_name="bank_routing")
-# Returns: "021000021"
+cairn_profile(action="list_preferences")
 ```
 
-### Entity-Scoped Profiles
+Lists the stored `user_preference` memories (up to 100) with their ids and creation dates.
 
-Keep different organizations' data separate:
+## Storing a Preference
 
-```
-# Personal profile
-cairn_profile_set(category="identity", field_name="ssn", value="123-45-6789")
-
-# Company profile
-cairn_profile_set(category="financial", field_name="ein", value="98-7654321", entity_id="acme")
-cairn_profile_set(category="professional", field_name="registered_agent", value="Northwest", entity_id="acme")
-
-# Retrieve only Acme's data
-cairn_profile_get(category="financial", entity_id="acme")
-```
-
-### Inventory Check
+Preferences are memories, so store one with `cairn_store`:
 
 ```
-cairn_profile_list()
-# identity: 4 fields
-# financial: 2 fields
-# contacts: 7 fields
-
-cairn_profile_list(entity_id="acme")
-# financial: 1 field
-# professional: 1 field
+cairn_store(content="Prefers small, reviewable commits", event_type="user_preference")
 ```
 
-## Security Model
+`user_preference` memories have priority 5 and never expire. They are surfaced by `cairn_query` and by the session hooks like any other memory. To change or remove one, use `cairn_memory` with `action="edit"` or `action="delete"` and the memory id from `list_preferences`.
 
-- **Encryption**: AES-256-GCM with a unique key per Cairn installation
-- **Key storage**: macOS Keychain (hardware-backed on Apple Silicon)
-- **At rest**: Values are encrypted in SQLite. Only metadata and field names are searchable.
-- **In transit**: Data never leaves your machine unless you explicitly enable cloud sync
-- **Cloud sync**: Optional. If enabled, encrypted values are synced as-is (still encrypted). Decryption only happens on devices with the Keychain key.
+## Scoping to an Entity
 
-## Tips
+To keep preferences for different clients or projects apart, pass `entity_id` to `cairn_store` and to `cairn_query`. A query with an `entity_id` returns only memories stored with that same id. See the [memory guide](memory.md).
 
-- **Metadata is not encrypted.** Use it for search-friendly labels (e.g., `{"bank": "Chase"}`) but do not put sensitive data in metadata. The actual value goes in `value`.
-- **Use `profile_list` before `profile_get`.** It shows you what categories and field counts exist without decrypting anything, so you know what to request.
-- **Entity scoping is optional.** Personal data (your SSN, passport) does not need an entity ID. Use entity scoping only for organizational data.
-- **Fields are upserted.** Calling `cairn_profile_set` with the same category + field_name overwrites the previous value. No versioning.
-- **Search is metadata-only.** `cairn_profile_search` searches field names and metadata, never encrypted values. This is by design.
+## Notes
+
+- `cairn_welcome` suggests calling `cairn_profile()` when the profile is empty.
+- The profile lives under `CAIRN_HOME` (default `~/.cairn`), so a separate home gives a separate profile.
+- The tool is also reachable through `cairn_call(tool="cairn_profile", args={...})` in condensed mode. See the [MCP tool reference](../reference/mcp-tools.md).

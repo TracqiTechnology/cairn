@@ -124,11 +124,11 @@ By using Cairn instead of CrewAI's default LanceDB storage, your crew gets:
 - **Graph relationships** -- memories are linked with typed edges (related, supersedes, contradicts)
 - **Cross-session persistence** -- memories survive across crew runs, sessions, and projects
 - **Local-first** -- no cloud, no API keys for storage. All data stays in `~/.cairn/cairn.db`
-- **384-dim local embeddings** -- Cairn uses bge-small-en-v1.5 (ONNX, runs on CPU)
+- **768-dim local embeddings** -- Cairn uses gte-modernbert-base (ONNX, runs on CPU)
 
 ### Limitations
 
-- Cairn generates its own embeddings (384-dim bge-small-en-v1.5). CrewAI's default OpenAI embeddings (1536-dim) are not used for storage. When CrewAI calls `search()` with a pre-computed embedding vector, the integration falls back to listing recent records. For best results, use `recall()` on the Memory object which routes through text-based search.
+- Cairn generates its own embeddings (768-dim gte-modernbert-base). CrewAI's default OpenAI embeddings (1536-dim) are not used for storage. When CrewAI calls `search()` with a pre-computed embedding vector, the integration falls back to listing recent records. For best results, use `recall()` on the Memory object which routes through text-based search.
 - `reset()` is a no-op. Cairn does not support bulk deletion. Use `cairn consolidate` from the CLI.
 - Scope hierarchy is simplified. Cairn uses flat project-based scoping rather than CrewAI's hierarchical `/company/team/project` paths.
 

@@ -24,7 +24,7 @@ Kompatibel mit **Claude Code** | **Cursor** | **Windsurf** | **Zed** | jedem MCP
 
 Die eingebaute `CLAUDE.md` von Claude Code ist eine einfache Textdatei. Für ein paar Notizen reicht sie, aber sie stößt an ihre Grenzen, wenn:
 
-- **Keine Suche möglich.** Ab 200 Zeilen bist du auf grep angewiesen. Cairn nutzt semantische Suche (bge-small-en-v1.5 Embeddings + sqlite-vec), um relevante Erinnerungen zu finden, auch wenn die Formulierung anders ist.
+- **Keine Suche möglich.** Ab 200 Zeilen bist du auf grep angewiesen. Cairn nutzt semantische Suche (gte-modernbert-base Embeddings + sqlite-vec), um relevante Erinnerungen zu finden, auch wenn die Formulierung anders ist.
 - **Kein automatisches Erfassen.** Jede Lektion muss manuell eingetragen werden. Cairn erkennt Entscheidungen und Debugging-Ergebnisse automatisch.
 - **Wächst endlos.** Keine Deduplizierung, kein Verfall, keine Widerspruchserkennung. Cairn löst Konflikte automatisch, dedupliziert semantisch ähnliche Einträge und lässt veraltete Erinnerungen verfallen.
 - **Eine Datei pro Projekt.** Kein projektübergreifendes Lernen. CAIRNs Gedächtnisgraph umfasst deine gesamte Entwicklungshistorie.
@@ -45,7 +45,7 @@ CLAUDE.md taugt für „immer Tabs verwenden." Cairn ist für den Fall, dass dei
 ## Hauptfunktionen
 
 - **12 MCP-Tools** — Speichern, Abfragen, Suchen, Checkpoint, Fortsetzen und mehr.
-- **Semantische Suche** — bge-small-en-v1.5 + sqlite-vec für schnelles, präzises Retrieval.
+- **Semantische Suche** — gte-modernbert-base + sqlite-vec für schnelles, präzises Retrieval.
 - **Automatisches Erfassen & Einblenden** — Hooks erkennen Entscheidungen und zeigen relevante Erinnerungen während der Arbeit.
 - **Checkpoint & Fortsetzen** — Aufgabe mittendrin unterbrechen, in der nächsten Sitzung weitermachen.
 - **Intelligentes Vergessen** — Zeitverfall, Konfliktlösung, Deduplizierung.

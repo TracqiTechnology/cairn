@@ -30,7 +30,7 @@ cairn setup
 
 This will:
 1. Create `~/.cairn/` directory
-2. Download the ONNX embedding model (~90 MB)
+2. Download the ONNX embedding model (gte-modernbert-base, about 570 MB)
 3. Register cairn as an MCP server with the detected client (Claude Code, Cursor, Windsurf, Cline)
 4. Install session hooks for auto-capture
 
@@ -56,7 +56,7 @@ Cairn Doctor
   Python: 3.11.x
   Package: cairn 1.3.0
   Database: ~/.cairn/cairn.db (OK)
-  Embedding model: bge-small-en-v1.5-onnx (OK)
+  Embedding model: gte-modernbert-base-onnx (OK)
   MCP server: registered (OK)
   Hooks: installed (OK)
 All checks passed.
