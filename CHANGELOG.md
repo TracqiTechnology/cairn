@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.2] - 2026-12-15
+
+### Fixed
+- **`tokenizers` 1.0.0 silently disabled semantic search.** It was released on
+  2026-12-15 without `Tokenizer.enable_padding`, so the embedder and the
+  reranker failed to load and search fell back to hash vectors, with only a
+  warning in the log. It also has no Linux x86_64 wheel, so a fresh install
+  there tries to build it from source. The dependency is now `tokenizers<1`.
+
 ## [2.2.1] - 2026-07-31
 
 ### Fixed
