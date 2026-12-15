@@ -65,6 +65,20 @@ jobs:
           # back to legacy mean pooling and silently degrade every embedding.
           printf '%s' '{"model_name": "gte-modernbert-base", "model_version": "v1", "dim": 768, "pooling": "cls", "output_name": null, "query_prefix": "", "doc_prefix": "", "max_length": 512, "pad_id": 50283, "pad_token": "[PAD]"}' > "$MODEL_DIR/cairn.json"
 
+      - name: Cache reranker model
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/cairn/models/ms-marco-MiniLM-L-6-v2-onnx
+          key: ms-marco-MiniLM-L-6-v2-onnx-${{ hashFiles('src/cairn/models_manifest.py') }}
+
+      - name: Download reranker model
+        # Otherwise the first query of the run fetches it, mid-suite and from
+        # whichever test happens to come first (several processes at once when
+        # that is test_concurrent_multiprocess). Uses the product's own
+        # downloader: the pinned release asset, every file sha256-verified, and
+        # a no-op for files the cache already restored intact.
+        run: uv run python -c "from cairn.model_download import download_model; download_model('ms-marco-MiniLM-L-6-v2', quiet=True)"
+
       - name: Lint
         run: uv run ruff check src/
 
