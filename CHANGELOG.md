@@ -101,11 +101,6 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   and PRs can't tell a later agent.
 
 ### Fixed
-- **`tokenizers` 1.0.0 silently disabled semantic search.** It was released on
-  2026-12-15 without `Tokenizer.enable_padding`, so the embedder and the
-  reranker failed to load and search fell back to hash vectors, with only a
-  warning in the log. It also has no Linux x86_64 wheel, so a fresh install
-  there tries to build it from source. The dependency is now `tokenizers<1`.
 - **Two processes downloading the same model could install a corrupt file.**
   Every download streamed into one shared `<file>.tmp`, and the checksum was
   taken from the bytes received rather than from the file on disk, so a second
@@ -252,6 +247,15 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
 - Gemini defaults are `gemini-3.5-flash-lite` / `gemini-3.8-flash` (the 2.5
   models are retired for new keys).
 - The HTTP daemon keeps its embedder loaded for 12 h instead of 10 min.
+
+## [2.2.2] - 2026-12-15
+
+### Fixed
+- **`tokenizers` 1.0.0 silently disabled semantic search.** It was released on
+  2026-12-15 without `Tokenizer.enable_padding`, so the embedder and the
+  reranker failed to load and search fell back to hash vectors, with only a
+  warning in the log. It also has no Linux x86_64 wheel, so a fresh install
+  there tries to build it from source. The dependency is now `tokenizers<1`.
 
 ## [2.2.1] - 2026-07-31
 
