@@ -8,7 +8,7 @@ Common issues and solutions when using Cairn.
 
 **Symptom**: First query hangs or errors with "Failed to download model" or connection timeout.
 
-**Cause**: Cairn downloads the bge-small-en-v1.5 ONNX model (~90 MB) on first use to `~/.cache/cairn/models/`.
+**Cause**: Cairn downloads the `gte-modernbert-base` ONNX embedding model (about 570 MB) to `~/.cache/cairn/models/gte-modernbert-base-onnx/` (`CAIRN_CACHE` moves the cache). It tries the release assets of the Cairn repository first and falls back to Hugging Face. Every file is checked against a pinned sha256, so a corrupt or wrong download is refused. The cross-encoder reranker (`ms-marco-MiniLM-L-6-v2`, about 91 MB) downloads separately on first use.
 
 **Solutions**:
 
@@ -17,9 +17,9 @@ Common issues and solutions when using Cairn.
    export HTTPS_PROXY=http://proxy.example.com:8080
    ```
 
-2. **Disk space**: Ensure at least 200 MB free in `~/.cache/cairn/`.
+2. **Disk space**: Ensure at least 1 GB free in `~/.cache/cairn/`.
 
-3. **Manual download**: Download the model files manually from [Hugging Face](https://huggingface.co/BAAI/bge-small-en-v1.5) and place them in `~/.cache/cairn/models/bge-small-en-v1.5-onnx/`.
+3. **Manual download**: Download `model.onnx`, `config.json`, `tokenizer_config.json` and `tokenizer.json` for [`Alibaba-NLP/gte-modernbert-base`](https://huggingface.co/Alibaba-NLP/gte-modernbert-base) (`model.onnx` is in the `onnx/` folder) and place them in `~/.cache/cairn/models/gte-modernbert-base-onnx/`. Then run `cairn setup --download-model`. It skips files that already match their checksum, refuses any that do not, and writes the pooling sidecar the model needs.
 
 4. **Verify with doctor**: Run `cairn doctor` to check model status.
 
@@ -37,10 +37,10 @@ Common issues and solutions when using Cairn.
 pip install onnxruntime
 ```
 
-Or install Cairn with all dependencies:
+`onnxruntime` is a base dependency of Cairn, so reinstalling the package restores it:
 
 ```bash
-pip install "cairn[all]"
+pip install --force-reinstall "cairn-memory[server]"
 ```
 
 Note: CoreML acceleration is intentionally disabled due to a memory leak in Apple's ANE runtime. CPU-only inference is used.
@@ -65,21 +65,20 @@ If `pip install` fails (e.g., no wheel for your platform), Cairn will continue t
 
 ---
 
-## High RSS Memory (300-400 MB)
+## High Memory Use
 
-**Symptom**: `cairn_health` reports "critical" RSS memory at 300-400 MB, or system monitor shows high memory usage.
+**Symptom**: `cairn_health` reports a "critical" RSS, or a system monitor shows a Cairn process using more than 1 GB.
 
-**Cause**: This is **expected behavior**, not a memory leak. The ONNX embedding model loads ~300 MB into RAM on first semantic query.
+**Cause**: This is expected, not a leak. The ONNX embedding model loads on the first semantic query, and a process that has loaded it takes about 1.2 to 1.6 GB. Each stdio session starts its own server and loads its own copy.
 
-**Lifecycle**:
+**Solutions**:
 
-```
-~31 MB idle → ~337 MB after first query → ~31 MB after 10 min idle
-```
+1. **Share one server**: On macOS, run a single HTTP daemon under launchd (`cairn serve install`) so every session shares one embedder. See the README for the setup.
+2. **Let it unload**: A stdio server unloads the model after 10 minutes without a query. `CAIRN_EMBED_IDLE_TIMEOUT_S` changes that. The HTTP daemon keeps it loaded for 12 hours by default.
+3. **Raise the health thresholds**: The `cairn_health` defaults are 350 MB (warn) and 800 MB (critical), which a loaded embedder exceeds. Pass `warn_mb` and `critical_mb` to match your setup.
+4. **Process limit**: A server that grows past its RSS limit exits so the client can restart it. The default is 3072 MB for stdio and 8192 MB for the HTTP daemon; `CAIRN_RSS_LIMIT_MB` overrides it.
 
-The model auto-unloads after 10 minutes without queries. The health check critical threshold is set to 800 MB to avoid false alarms during normal peak usage.
-
-**When to worry**: If RSS stays above 500 MB with no active queries for more than 15 minutes, or if it grows unboundedly over time, that may indicate an actual issue. File a bug report with the output of `cairn_health`.
+**When to worry**: If RSS keeps growing with no activity, file a bug report with the output of `cairn_health`.
 
 ---
 
@@ -107,30 +106,27 @@ The model auto-unloads after 10 minutes without queries. The health check critic
 
 ## Hook Server Not Running
 
-**Symptom**: Claude Code hooks don't trigger Cairn (no memory capture, no coordination).
+**Symptom**: Claude Code hooks don't surface memories (no `[MEMORY]` blocks after edits or prompts).
 
-**Cause**: The hook daemon (`src/cairn/server/hook_server/`) isn't running or can't be reached via its Unix Domain Socket.
+**Cause**: The hook server runs inside the Cairn MCP server (the HTTP daemon or a stdio session) and listens on a Unix domain socket, `~/.cairn/hook.sock`. If that server is not running, or died without cleaning up the socket, the hook client skips surfacing.
 
 **Solutions**:
 
 1. **Check status**:
    ```bash
+   cairn hooks doctor
    cairn doctor
    ```
-   Look for the "Hook server" line.
+   `cairn doctor` reports whether the surface hook is wired and whether `hook.sock` is present. `cairn hooks doctor` checks the hook configuration.
 
-2. **Restart manually**:
-   ```bash
-   cairn hooks restart
-   ```
+2. **Restart the server**: Restart your agent client so it relaunches the stdio server. If you run the HTTP daemon, check it with `cairn serve status` and reinstall it with `cairn serve install` (macOS launchd).
 
-3. **Check socket**: The UDS lives at `~/.cairn/hook.sock`. If it's stale (process died without cleanup), remove it:
+3. **Stale socket**: If the server is stopped and `~/.cairn/hook.sock` is still there, remove it and start the server again:
    ```bash
    rm ~/.cairn/hook.sock
-   cairn hooks start
    ```
 
-Note: Hooks fail open — if the daemon is unreachable, Claude Code continues working normally. You just lose auto-capture and coordination features until the daemon is restarted.
+Note: Hooks fail open. If the socket is unreachable, Claude Code continues working normally and you only lose automatic memory surfacing until the server is back.
 
 ---
 

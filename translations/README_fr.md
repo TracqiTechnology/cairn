@@ -24,7 +24,7 @@ Compatible avec **Claude Code** | **Cursor** | **Windsurf** | **Zed** | tout cli
 
 Le `CLAUDE.md` intégré à Claude Code est un fichier texte brut. Il fonctionne pour quelques notes, mais il atteint ses limites quand :
 
-- **Impossible de chercher.** Au-delà de 200 lignes, vous dépendez de grep. Cairn utilise la recherche sémantique (embeddings bge-small-en-v1.5 + sqlite-vec) pour trouver les souvenirs pertinents même quand la formulation est différente.
+- **Impossible de chercher.** Au-delà de 200 lignes, vous dépendez de grep. Cairn utilise la recherche sémantique (embeddings gte-modernbert-base + sqlite-vec) pour trouver les souvenirs pertinents même quand la formulation est différente.
 - **Pas de capture automatique.** Chaque leçon doit être écrite manuellement. Cairn détecte les décisions et les résultats de débogage automatiquement.
 - **Grossit indéfiniment.** Pas de déduplication, pas de décroissance, pas de détection de contradictions. Cairn résout les conflits automatiquement, déduplique les entrées sémantiquement similaires et fait décroître les souvenirs obsolètes.
 - **Un fichier par projet.** Pas d'apprentissage inter-projets. Le graphe de mémoire d'Cairn couvre tout votre historique de développement.
@@ -45,7 +45,7 @@ CLAUDE.md suffit pour noter « toujours utiliser les tabs ». Cairn, c'est pour 
 ## Fonctionnalités Principales
 
 - **12 Outils MCP** — Stocker, interroger, chercher, checkpoint, reprendre et plus.
-- **Recherche Sémantique** — bge-small-en-v1.5 + sqlite-vec pour une récupération rapide et précise.
+- **Recherche Sémantique** — gte-modernbert-base + sqlite-vec pour une récupération rapide et précise.
 - **Capture et Affichage Automatiques** — Les hooks détectent les décisions et affichent les souvenirs pertinents pendant le travail.
 - **Checkpoint et Reprise** — Arrêtez une tâche en cours, reprenez dans la session suivante.
 - **Oubli Intelligent** — Décroissance temporelle, résolution de conflits, déduplication.

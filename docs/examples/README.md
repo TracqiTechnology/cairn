@@ -242,12 +242,10 @@ dismiss_reminder(reminder_id="reminder-id-here")
 
 ### CLI
 
-```bash
-# Export all memories to JSON
-cairn export memories.json
+There is no `export` or `import` command. `cairn backup` copies the database to `~/.cairn/backups/` (the last 5 are kept), and `cairn export-obsidian` writes memories out as Obsidian notes. See the [CLI reference](../reference/cli.md). To move memories as JSON, use the Python API below.
 
-# Import memories from JSON (replaces existing)
-cairn import memories.json
+```bash
+cairn backup
 ```
 
 ### Python API

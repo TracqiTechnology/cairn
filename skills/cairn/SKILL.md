@@ -92,7 +92,7 @@ cairn_query(mode="browse", browse_by="type")
 
 Cairn's query pipeline runs 7 phases to find the most relevant memories:
 
-1. **Vector similarity** — Embedding search (bge-small-en-v1.5, 384-dim) via sqlite-vec
+1. **Vector similarity** — Embedding search (gte-modernbert-base, 768-dim) via sqlite-vec
 2. **Full-text search** — FTS5 with BM25 scoring
 3. **Strong signal short-circuit** — Skip expensive phases when FTS5 finds an exact match
 4. **Score fusion** — Reciprocal Rank Fusion combines vector + text scores
@@ -138,7 +138,7 @@ This hybrid approach achieves 95.4% on LongMemEval (500-question benchmark).
 ## How It Works Under the Hood
 
 - **Storage:** SQLite with WAL mode. Single file at `~/.cairn/cairn.db`.
-- **Embeddings:** bge-small-en-v1.5 via ONNX Runtime (~90MB RAM). LRU cache (512 entries).
+- **Embeddings:** gte-modernbert-base via ONNX Runtime (about 1.2 to 1.6 GB RAM per process once loaded). LRU cache (512 entries).
 - **Vector search:** sqlite-vec extension for ANN similarity search.
 - **Text search:** FTS5 with BM25 ranking.
 - **Dedup:** Jaccard similarity with per-type thresholds (0.70-0.90). Content-level and embedding-level.

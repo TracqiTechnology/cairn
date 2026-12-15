@@ -56,7 +56,6 @@ Cairn is the only option that combines local-first, graph-based relationships, s
         │  cairn_store()      │
         │  cairn_welcome()    │
         │  cairn_profile()    │
-        │  cairn_lessons()    │
         │  cairn_checkpoint() │
         └─────────────────────┘
 ```
@@ -260,7 +259,7 @@ async function autoRecall(
 
   // Cross-session lessons (every 100 turns or first turn)
   if (turnCount === 0 || turnCount % 100 === 0) {
-    const lessons = await bridge.call("cairn_lessons", { limit: 5 });
+    const lessons = await bridge.call("cairn_query", { query: "lessons learned", event_type: "lesson_learned", limit: 5 });
     if (lessons?.length > 0) {
       parts.push(formatLessons(lessons));
     }

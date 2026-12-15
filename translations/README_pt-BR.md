@@ -24,7 +24,7 @@ Funciona com **Claude Code** | **Cursor** | **Windsurf** | **Zed** | qualquer cl
 
 O `CLAUDE.md` integrado ao Claude Code é um arquivo de texto puro. Funciona para algumas anotações, mas colapsa quando:
 
-- **Não dá pra buscar.** Acima de 200 linhas, você fica dependendo de grep. O Cairn usa busca semântica (embeddings bge-small-en-v1.5 + sqlite-vec) para encontrar memórias relevantes mesmo quando a redação é diferente.
+- **Não dá pra buscar.** Acima de 200 linhas, você fica dependendo de grep. O Cairn usa busca semântica (embeddings gte-modernbert-base + sqlite-vec) para encontrar memórias relevantes mesmo quando a redação é diferente.
 - **Não captura automaticamente.** Cada lição precisa ser escrita manualmente. O Cairn detecta decisões e resultados de debugging automaticamente.
 - **Cresce infinitamente.** Sem dedup, sem decaimento, sem detecção de contradições. O Cairn resolve conflitos automaticamente, deduplica entradas semanticamente similares e decai memórias obsoletas.
 - **Um arquivo por projeto.** Sem aprendizado entre projetos. O grafo de memória do Cairn abrange todo o seu histórico de desenvolvimento.
@@ -45,7 +45,7 @@ CLAUDE.md serve pra anotar "sempre usar tabs." Cairn é para quando seu agente p
 ## Principais Funcionalidades
 
 - **12 Ferramentas MCP** — Armazenar, consultar, buscar, checkpoint, retomar e mais.
-- **Busca Semântica** — bge-small-en-v1.5 + sqlite-vec para recuperação rápida e precisa.
+- **Busca Semântica** — gte-modernbert-base + sqlite-vec para recuperação rápida e precisa.
 - **Captura e Surfacing Automáticos** — Hooks detectam decisões e exibem memórias relevantes durante o trabalho.
 - **Checkpoint e Retomada** — Pare uma tarefa no meio, continue na próxima sessão.
 - **Esquecimento Inteligente** — Decaimento temporal, resolução de conflitos, deduplicação.

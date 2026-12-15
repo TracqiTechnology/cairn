@@ -1,360 +1,643 @@
 # CLI Commands
 
-All commands are invoked as `cairn <command>`. The CLI is implemented in `src/cairn/cli.py`.
+Every command is run as `cairn <command>`. The parser is in `src/cairn/cli.py`; this page is read from it, so `cairn <command> --help` shows the same arguments.
 
----
+34 commands:
 
-## Core Commands
+| Command | Purpose |
+|---|---|
+| [`query`](#cairn-query) | Search memories by semantic similarity or exact phrase |
+| [`store`](#cairn-store) | Store a memory with a specified type |
+| [`remember`](#cairn-remember) | Store a permanent user preference |
+| [`timeline`](#cairn-timeline) | Show memory timeline grouped by day |
+| [`setup`](#cairn-setup) | Set up Cairn: download model, initialize DB |
+| [`status`](#cairn-status) | Show memory count, store size, model status |
+| [`doctor`](#cairn-doctor) | Verify installation: import, model, database |
+| [`migrate-home`](#cairn-migrate-home) | Migrate legacy ~/.omega data dir to ~/.cairn (non-destructive) |
+| [`migrate-embeddings`](#cairn-migrate-embeddings) | Rebuild vec table + re-embed the store for the current model/dimension |
+| [`migrate-db`](#cairn-migrate-db) | Migrate JSON graphs to SQLite backend |
+| [`reingest`](#cairn-reingest) | Load store.jsonl entries into graph system |
+| [`cleanup`](#cairn-cleanup) | Archive automatic-capture noise; backfill summaries and file paths (dry run by default) |
+| [`rekey-projects`](#cairn-rekey-projects) | Re-key memories stored under a filesystem path to the project slug (dry run by default) |
+| [`compile`](#cairn-compile) | Write a project's durable memories to .claude/cairn-rules.md (dry run by default) |
+| [`consolidate`](#cairn-consolidate) | Deduplicate, prune, and optimize memory |
+| [`rollup`](#cairn-rollup) | Synthesize aging episodic memories into durable project_history (LLM) |
+| [`link`](#cairn-link) | Discover and link related memories (vector-similarity edges) |
+| [`gc`](#cairn-gc) | Storage GC: re-embed hash-tainted rows, drain dead queues, VACUUM |
+| [`backup`](#cairn-backup) | Back up cairn.db to ~/.cairn/backups/ (keeps last 5) |
+| [`compact`](#cairn-compact) | Cluster and summarize related memories |
+| [`stats`](#cairn-stats) | Show memory type distribution and health summary |
+| [`activity`](#cairn-activity) | Show recent session activity overview |
+| [`logs`](#cairn-logs) | Show recent hook errors from hooks.log |
+| [`validate`](#cairn-validate) | Validate cairn.db integrity (SQLite + FTS5) |
+| [`serve`](#cairn-serve) | Run MCP server (stdio or HTTP daemon) |
+| [`proxy`](#cairn-proxy) | Manage jit-proxy daemon |
+| [`hooks`](#cairn-hooks) | Manage Claude Code hooks |
+| [`remind`](#cairn-remind) | Manage time-based reminders (experimental) |
+| [`export-obsidian`](#cairn-export-obsidian) | Export memories as Obsidian-compatible markdown files |
+| [`eval-retrieval`](#cairn-eval-retrieval) | Evaluate retrieval quality with probe queries |
+| [`eval-context-packet`](#cairn-eval-context-packet) | Evaluate task-aware context packet quality |
+| [`backfill-context-packet`](#cairn-backfill-context-packet) | Preview or apply context packet miss edge backfill |
+| [`diagnose-context-packet`](#cairn-diagnose-context-packet) | Explain context packet misses from an eval report |
+| [`maintain-context-packet`](#cairn-maintain-context-packet) | Run packet eval plus capped miss backfill. |
 
-### `cairn setup`
-
-Set up Cairn: create directories, download embedding model, initialize database, register MCP server, install hooks, update CLAUDE.md.
-
-```
-cairn setup [--download-model] [--client {claude-code}]
-```
-
-| Option | Description |
-|--------|-------------|
-| `--download-model` | Download bge-small-en-v1.5 ONNX model (upgrade from all-MiniLM-L6-v2) |
-| `--client {claude-code}` | Configure a specific client (MCP registration, hooks) |
-
-### `cairn doctor`
-
-Verify installation health: imports, embedding model, database, MCP registration, hooks.
-
-```
-cairn doctor [--client {claude-code}]
-```
-
-| Option | Description |
-|--------|-------------|
-| `--client {claude-code}` | Include client-specific checks (MCP registration, hooks) |
-
-### `cairn status`
-
-Show memory count, database size, model status, edge count.
-
-```
-cairn status
-```
-
-### `cairn serve`
-
-Run the MCP server in stdio mode. Used by Claude Code internally -- not normally called directly.
-
-```
-cairn serve
-```
-
----
-
-## Memory Commands
+## Commands
 
 ### `cairn query`
 
-Search memories by semantic similarity or exact phrase match.
+Search memories by semantic similarity or exact phrase
 
 ```
-cairn query <text> [--exact] [--limit N] [--json]
+cairn query [-h] [--exact] [--limit LIMIT] [--json] query_text [query_text ...]
 ```
 
-| Option | Description |
-|--------|-------------|
-| `<text>` | Search text (positional, one or more words) |
+| Argument | Description |
+|---|---|
+| `query_text` | Search text |
 | `--exact` | Use FTS5 exact phrase search instead of semantic |
-| `--limit N` | Max results (default: 10) |
-| `--json` | Output as JSON |
-
-Example:
-
-```
-cairn query "database migration pattern" --limit 5
-cairn query "threading deadlock" --exact
-```
+| `--limit` `LIMIT` | Max results (default: 10) |
+| `--json` | Output as JSON (also: CAIRN_JSON=1) |
 
 ### `cairn store`
 
-Store a memory with a specified type.
+Store a memory with a specified type
 
 ```
-cairn store <content> [-t TYPE]
+cairn store [-h] [-t {memory,lesson,decision,error,task,preference}] [--json] content [content ...]
 ```
 
-| Option | Description |
-|--------|-------------|
-| `<content>` | Memory content (positional, one or more words) |
-| `-t`, `--type` | Memory type: `memory` (default), `lesson`, `decision`, `error`, `task`, `preference` |
-
-Example:
-
-```
-cairn store "Always use absolute paths in hooks" -t lesson
-cairn store "Switched from PyPDF2 to Docling for PDF extraction" -t decision
-```
+| Argument | Description |
+|---|---|
+| `content` | Memory content |
+| `-t`, `--type` | Memory type (default: memory) (one of `memory`, `lesson`, `decision`, `error`, `task`, `preference`) |
+| `--json` | Output as JSON (also: CAIRN_JSON=1) |
 
 ### `cairn remember`
 
-Store a permanent user preference.
+Store a permanent user preference
 
 ```
-cairn remember <text>
+cairn remember [-h] [--json] text [text ...]
 ```
 
-Example:
-
-```
-cairn remember "I prefer tabs over spaces"
-```
+| Argument | Description |
+|---|---|
+| `text` | Preference text |
+| `--json` | Output as JSON (also: CAIRN_JSON=1) |
 
 ### `cairn timeline`
 
-Show memory timeline grouped by day.
+Show memory timeline grouped by day
 
 ```
-cairn timeline [--days N] [--json]
+cairn timeline [-h] [--days DAYS] [--json]
 ```
 
-| Option | Description |
-|--------|-------------|
-| `--days N` | Number of days to show (default: 7) |
-| `--json` | Output as JSON |
+| Argument | Description |
+|---|---|
+| `--days` `DAYS` | Number of days to show (default: 7) |
+| `--json` | Output as JSON (also: CAIRN_JSON=1) |
 
----
+### `cairn setup`
 
-## Maintenance Commands
-
-### `cairn consolidate`
-
-Deduplicate, prune stale memories, cap session summaries, clean orphaned edges.
+Set up Cairn: download model, initialize DB
 
 ```
-cairn consolidate [--prune-days N]
+cairn setup [-h] [--download-model] [--client {claude-code,claude-desktop,cursor,windsurf,cline,codex,antigravity,venv}] [--dry-run] [--hooks-only]
 ```
 
-| Option | Description |
-|--------|-------------|
-| `--prune-days N` | Prune entries older than N days with zero access (default: 30) |
+| Argument | Description |
+|---|---|
+| `--download-model` | Eagerly download the intended embedder + reranker now (verified). Without this, the embedder auto-downloads on first use. |
+| `--client` | Configure a specific client (MCP registration, hooks) (one of `claude-code`, `claude-desktop`, `cursor`, `windsurf`, `cline`, `codex`, `antigravity`, `venv`) |
+| `--dry-run` | Show what would change without writing any files |
+| `--hooks-only` | Configure hooks and CLAUDE.md WITHOUT MCP server (saves ~600MB RAM per session) |
 
-### `cairn compact`
+### `cairn status`
 
-Cluster and summarize related memories to reduce noise.
-
-```
-cairn compact [-t TYPE] [--threshold FLOAT] [--dry-run]
-```
-
-| Option | Description |
-|--------|-------------|
-| `-t`, `--type` | Event type to compact: `lesson_learned` (default), `decision`, `error_pattern`, `task_completion` |
-| `--threshold` | Similarity threshold for clustering (default: 0.60) |
-| `--dry-run` | Preview clusters without compacting |
-
-### `cairn backup`
-
-Back up cairn.db to ~/.cairn/backups/ (keeps last 5).
+Show memory count, store size, model status
 
 ```
-cairn backup
+cairn status [-h] [--json]
 ```
 
-### `cairn validate`
+| Argument | Description |
+|---|---|
+| `--json` | Output as JSON (also: CAIRN_JSON=1) |
 
-Validate cairn.db integrity (SQLite + FTS5 + vec index).
+### `cairn doctor`
 
-```
-cairn validate [--repair]
-```
-
-| Option | Description |
-|--------|-------------|
-| `--repair` | Attempt to repair FTS5 index if corrupted |
-
-### `cairn stats`
-
-Show memory type distribution and health summary.
+Verify installation: import, model, database
 
 ```
-cairn stats [--json]
+cairn doctor [-h] [--client {claude-code,claude-desktop,cursor,windsurf,cline,codex,antigravity,venv}] [--json]
 ```
 
-| Option | Description |
-|--------|-------------|
-| `--json` | Output as JSON |
+| Argument | Description |
+|---|---|
+| `--client` | Include client-specific checks (MCP, hooks) (one of `claude-code`, `claude-desktop`, `cursor`, `windsurf`, `cline`, `codex`, `antigravity`, `venv`) |
+| `--json` | Output as JSON (also: CAIRN_JSON=1) |
 
-### `cairn activity`
+### `cairn migrate-home`
 
-Show recent session activity overview.
-
-```
-cairn activity [--days N] [--json]
-```
-
-| Option | Description |
-|--------|-------------|
-| `--days N` | Number of days to show (default: 7) |
-| `--json` | Output as JSON |
-
-### `cairn logs`
-
-Show recent hook errors from hooks.log.
+Migrate legacy ~/.omega data dir to ~/.cairn (non-destructive)
 
 ```
-cairn logs [-n LINES]
+cairn migrate-home [-h]
 ```
 
-| Option | Description |
-|--------|-------------|
-| `-n`, `--lines` | Number of lines to show (default: 50) |
+### `cairn migrate-embeddings`
 
----
-
-## Knowledge Commands
-
-### `cairn knowledge scan`
-
-Scan ~/.cairn/documents/ for new or changed files and auto-ingest. Alias: `cairn kb scan`.
+Rebuild vec table + re-embed the store for the current model/dimension
 
 ```
-cairn knowledge scan [--dir PATH]
+cairn migrate-embeddings [-h] [--force]
 ```
 
-| Option | Description |
-|--------|-------------|
-| `--dir` | Custom directory to scan (default: ~/.cairn/documents/) |
-
-### `cairn knowledge list`
-
-List all ingested documents with chunk counts and metadata.
-
-```
-cairn knowledge list
-```
-
-### `cairn knowledge search`
-
-Search across ingested documents using vector similarity.
-
-```
-cairn knowledge search <query> [--limit N]
-```
-
-| Option | Description |
-|--------|-------------|
-| `<query>` | Search query (positional) |
-| `--limit N` | Max results (default: 5) |
-
----
-
-## Cloud Commands
-
-### `cairn cloud setup`
-
-Configure Supabase connection for cloud sync.
-
-```
-cairn cloud setup [--url URL] [--key KEY] [--service-key KEY]
-```
-
-| Option | Description |
-|--------|-------------|
-| `--url` | Supabase project URL |
-| `--key` | Supabase anon key |
-| `--service-key` | Supabase service role key (optional) |
-
-### `cairn cloud sync`
-
-Sync local data to Supabase cloud.
-
-```
-cairn cloud sync
-```
-
-### `cairn cloud pull`
-
-Pull memories and documents from Supabase cloud.
-
-```
-cairn cloud pull
-```
-
-### `cairn cloud status`
-
-Show cloud sync status.
-
-```
-cairn cloud status
-```
-
-### `cairn cloud schema`
-
-Print the Supabase SQL schema for manual setup.
-
-```
-cairn cloud schema
-```
-
-### `cairn cloud verify`
-
-Verify the Supabase connection is working.
-
-```
-cairn cloud verify
-```
-
----
-
-## Mobile Commands
-
-### `cairn mobile setup`
-
-Print setup instructions for mobile access via mcp-proxy + Tailscale.
-
-```
-cairn mobile setup
-```
-
-### `cairn mobile serve`
-
-Start an mcp-proxy HTTP server for mobile access.
-
-```
-cairn mobile serve [--port PORT] [--host HOST]
-```
-
-| Option | Description |
-|--------|-------------|
-| `--port` | HTTP port (default: 8089) |
-| `--host` | Bind address (default: 127.0.0.1) |
-
----
-
-## Migration Commands
-
-### `cairn migrate`
-
-Copy MAGMA data to Cairn (non-destructive legacy migration).
-
-```
-cairn migrate
-```
+| Argument | Description |
+|---|---|
+| `--force` | proceed even if live Cairn servers are registered |
 
 ### `cairn migrate-db`
 
-Migrate legacy JSON graphs to the SQLite backend.
+Migrate JSON graphs to SQLite backend
 
 ```
-cairn migrate-db [--force]
+cairn migrate-db [-h] [--force]
 ```
 
-| Option | Description |
-|--------|-------------|
+| Argument | Description |
+|---|---|
 | `--force` | Overwrite existing SQLite database |
 
 ### `cairn reingest`
 
-Reload store.jsonl entries into the graph system.
+Load store.jsonl entries into graph system
 
 ```
-cairn reingest
+cairn reingest [-h]
 ```
+
+### `cairn cleanup`
+
+Archive automatic-capture noise; backfill summaries and file paths (dry run by default)
+
+```
+cairn cleanup [-h] [--apply]
+```
+
+| Argument | Description |
+|---|---|
+| `--apply` | Change the store (default: report only) |
+
+### `cairn rekey-projects`
+
+Re-key memories stored under a filesystem path to the project slug (dry run by default)
+
+```
+cairn rekey-projects [-h] [--apply] [--db DB]
+```
+
+| Argument | Description |
+|---|---|
+| `--apply` | Change the store (default: report only) |
+| `--db` `DB` | Database file (default: $CAIRN_HOME/cairn.db) |
+
+### `cairn compile`
+
+Write a project's durable memories to .claude/cairn-rules.md (dry run by default)
+
+```
+cairn compile [-h] [--repo REPO] [--project PROJECT] [--write] [--max-chars MAX_CHARS]
+```
+
+| Argument | Description |
+|---|---|
+| `--repo` `REPO` | Repository to write into (default: current directory) |
+| `--project` `PROJECT` | Project slug (default: resolved from --repo) |
+| `--write` | Write the file and the CLAUDE.md import (default: print only) |
+| `--max-chars` `MAX_CHARS` | Cap on the rules (default 6000) |
+
+### `cairn consolidate`
+
+Deduplicate, prune, and optimize memory
+
+```
+cairn consolidate [-h] [--prune-days PRUNE_DAYS]
+```
+
+| Argument | Description |
+|---|---|
+| `--prune-days` `PRUNE_DAYS` | Prune entries older than N days with 0 access (default: 30) |
+
+### `cairn rollup`
+
+Synthesize aging episodic memories into durable project_history (LLM)
+
+```
+cairn rollup [-h] [--min-age-days MIN_AGE_DAYS] [--max-windows MAX_WINDOWS] [--dry-run]
+```
+
+| Argument | Description |
+|---|---|
+| `--min-age-days` `MIN_AGE_DAYS` | Only roll rows older than N days (default: 30) |
+| `--max-windows` `MAX_WINDOWS` | Max project-month windows per run (default: 6) |
+| `--dry-run` | Print the synthesis without writing anything |
+
+### `cairn link`
+
+Discover and link related memories (vector-similarity edges)
+
+```
+cairn link [-h] [--hours HOURS] [--dry-run]
+```
+
+| Argument | Description |
+|---|---|
+| `--hours` `HOURS` | Lookback window in hours (default: 48) |
+| `--dry-run` |  |
+
+### `cairn gc`
+
+Storage GC: re-embed hash-tainted rows, drain dead queues, VACUUM
+
+```
+cairn gc [-h]
+```
+
+### `cairn backup`
+
+Back up cairn.db to ~/.cairn/backups/ (keeps last 5)
+
+```
+cairn backup [-h]
+```
+
+### `cairn compact`
+
+Cluster and summarize related memories
+
+```
+cairn compact [-h] [-t {lesson_learned,decision,error_pattern,task_completion}] [--threshold THRESHOLD] [--dry-run]
+```
+
+| Argument | Description |
+|---|---|
+| `-t`, `--type` | Event type to compact (default: lesson_learned) (one of `lesson_learned`, `decision`, `error_pattern`, `task_completion`) |
+| `--threshold` `THRESHOLD` | Similarity threshold (default: 0.60) |
+| `--dry-run` | Show what would be compacted without changing data |
+
+### `cairn stats`
+
+Show memory type distribution and health summary
+
+```
+cairn stats [-h] [--json] [--card]
+```
+
+| Argument | Description |
+|---|---|
+| `--json` | Output as JSON (also: CAIRN_JSON=1) |
+| `--card` | Show a shareable stats card |
+
+### `cairn activity`
+
+Show recent session activity overview
+
+```
+cairn activity [-h] [--days DAYS] [--json]
+```
+
+| Argument | Description |
+|---|---|
+| `--days` `DAYS` | Number of days to show (default: 7) |
+| `--json` | Output as JSON (also: CAIRN_JSON=1) |
+
+### `cairn logs`
+
+Show recent hook errors from hooks.log
+
+```
+cairn logs [-h] [-n LINES]
+```
+
+| Argument | Description |
+|---|---|
+| `-n`, `--lines` `LINES` | Number of lines to show (default: 50) |
+
+### `cairn validate`
+
+Validate cairn.db integrity (SQLite + FTS5)
+
+```
+cairn validate [-h] [--repair]
+```
+
+| Argument | Description |
+|---|---|
+| `--repair` | Attempt to repair FTS5 index if corrupted |
+
+### `cairn serve`
+
+Run MCP server (stdio or HTTP daemon)
+
+```
+cairn serve [-h] [--daemon] [--no-condensed] {install,uninstall,status,migrate-config,restore-config} ...
+```
+
+| Argument | Description |
+|---|---|
+| `--daemon` | Run as HTTP daemon (CAIRN_TRANSPORT=http) |
+| `--no-condensed` | Disable condensed mode (expose all tools individually instead of meta-tools) |
+
+#### `cairn serve install`
+
+Install launchd daemon and load it
+
+```
+cairn serve install [-h]
+```
+
+#### `cairn serve uninstall`
+
+Unload and remove launchd daemon
+
+```
+cairn serve uninstall [-h]
+```
+
+#### `cairn serve status`
+
+Check daemon status and health
+
+```
+cairn serve status [-h]
+```
+
+#### `cairn serve migrate-config`
+
+Migrate ~/.claude.json from stdio to http
+
+```
+cairn serve migrate-config [-h]
+```
+
+#### `cairn serve restore-config`
+
+Restore ~/.claude.json from backup
+
+```
+cairn serve restore-config [-h]
+```
+
+### `cairn proxy`
+
+Manage jit-proxy daemon
+
+```
+cairn proxy [-h] {install,uninstall,status,migrate-config,restore-config} ...
+```
+
+#### `cairn proxy install`
+
+Install jit-proxy launchd daemon
+
+```
+cairn proxy install [-h]
+```
+
+#### `cairn proxy uninstall`
+
+Unload and remove jit-proxy daemon
+
+```
+cairn proxy uninstall [-h]
+```
+
+#### `cairn proxy status`
+
+Check jit-proxy daemon status and health
+
+```
+cairn proxy status [-h]
+```
+
+#### `cairn proxy migrate-config`
+
+Migrate ~/.claude.json jit-proxy from stdio to http
+
+```
+cairn proxy migrate-config [-h]
+```
+
+#### `cairn proxy restore-config`
+
+Restore ~/.claude.json from backup
+
+```
+cairn proxy restore-config [-h]
+```
+
+### `cairn hooks`
+
+Manage Claude Code hooks
+
+```
+cairn hooks [-h] {setup,path,doctor} ...
+```
+
+#### `cairn hooks setup`
+
+Configure hooks in ~/.claude/settings.json
+
+```
+cairn hooks setup [-h]
+```
+
+#### `cairn hooks path`
+
+Print the hooks directory path
+
+```
+cairn hooks path [-h]
+```
+
+#### `cairn hooks doctor`
+
+Check hook configuration health
+
+```
+cairn hooks doctor [-h]
+```
+
+### `cairn remind`
+
+Manage time-based reminders (experimental)
+
+```
+cairn remind [-h] {set,list,check,dismiss} ...
+```
+
+#### `cairn remind set`
+
+Set a new reminder
+
+```
+cairn remind set [-h] -d DURATION [--context CONTEXT] text [text ...]
+```
+
+| Argument | Description |
+|---|---|
+| `text` | Reminder text |
+| `-d`, `--duration` `DURATION` | Duration: 1h, 30m, 2d, 1w, 1d12h (required) |
+| `--context` `CONTEXT` | Optional context for the reminder |
+
+#### `cairn remind list`
+
+List reminders
+
+```
+cairn remind list [-h] [--status {pending,fired,dismissed,all}]
+```
+
+| Argument | Description |
+|---|---|
+| `--status` | Filter by status (default: pending + fired) (one of `pending`, `fired`, `dismissed`, `all`) |
+
+#### `cairn remind check`
+
+Check for due reminders
+
+```
+cairn remind check [-h] [--notify]
+```
+
+| Argument | Description |
+|---|---|
+| `--notify` | Send macOS notification for due reminders |
+
+#### `cairn remind dismiss`
+
+Dismiss a reminder
+
+```
+cairn remind dismiss [-h] reminder_id
+```
+
+| Argument | Description |
+|---|---|
+| `reminder_id` | Reminder ID to dismiss |
+
+### `cairn export-obsidian`
+
+Export memories as Obsidian-compatible markdown files
+
+```
+cairn export-obsidian [-h] [--output-dir OUTPUT_DIR] [--project PROJECT] [--limit LIMIT]
+```
+
+| Argument | Description |
+|---|---|
+| `--output-dir` `OUTPUT_DIR` | Root directory for exported vault (default: ./cairn-vault) |
+| `--project` `PROJECT` | Only export memories for this project |
+| `--limit` `LIMIT` | Max memories to export (default: all) |
+
+### `cairn eval-retrieval`
+
+Evaluate retrieval quality with probe queries
+
+```
+cairn eval-retrieval [-h] [--sample-size SAMPLE_SIZE] [--top-k TOP_K] [--judge] [--model MODEL] [--seed SEED] [--output OUTPUT] [--json] [--build-probes] [--probes PROBES] [--from-query-log] [--rejudge PROBES] [--ab VAR=VAL_A|VAL_B]
+```
+
+| Argument | Description |
+|---|---|
+| `--sample-size` `SAMPLE_SIZE` | Number of memories to probe (default: 20) |
+| `--top-k` `TOP_K` | Results per probe (default: 5) |
+| `--judge` | Use LLM to generate queries and score relevance |
+| `--model` `MODEL` | LLM model for judge mode (default `claude-haiku-4-5-20251001`) |
+| `--seed` `SEED` | Random seed for reproducible sampling (default: 42) |
+| `--output` `OUTPUT` | Save JSON report to this path |
+| `--json` | Output as JSON to stdout (also: CAIRN_JSON=1) |
+| `--build-probes` | Build a frozen judged probe set (v2, needs LLM provider) and exit |
+| `--probes` `PROBES` | Run eval v2 against a frozen probe-set JSON (provider-free) |
+| `--from-query-log` | With --build-probes: source topics from real logged queries (replay) |
+| `--rejudge` `PROBES` | Re-grade a frozen probe set with the configured judge (same questions, new answer key) |
+| `--ab` `VAR=VAL_A|VAL_B` | Paired A/B over one env knob on the probe set (e.g. CAIRN_CROSS_ENCODER=1\|0) + sign test |
+
+### `cairn eval-context-packet`
+
+Evaluate task-aware context packet quality
+
+```
+cairn eval-context-packet [-h] [--sample-size SAMPLE_SIZE] [--budget-tokens BUDGET_TOKENS] [--mode {before_edit,planning,debug,review,command}] [--seed SEED] [--output OUTPUT] [--probe-cache PROBE_CACHE] [--json]
+```
+
+| Argument | Description |
+|---|---|
+| `--sample-size` `SAMPLE_SIZE` | Number of memories to probe (default: 20) |
+| `--budget-tokens` `BUDGET_TOKENS` | Packet budget in approximate tokens (default `800`) |
+| `--mode` | (one of `before_edit`, `planning`, `debug`, `review`, `command`; default `before_edit`) |
+| `--seed` `SEED` | Random seed for reproducible sampling (default `42`) |
+| `--output` `OUTPUT` | Save JSON report to this path |
+| `--probe-cache` `PROBE_CACHE` | Load/save fixed packet probe cache |
+| `--json` | Output as JSON |
+
+### `cairn backfill-context-packet`
+
+Preview or apply context packet miss edge backfill
+
+```
+cairn backfill-context-packet [-h] --report REPORT [--threshold THRESHOLD] [--max-connections-per-source MAX_CONNECTIONS_PER_SOURCE] [--max-edges MAX_EDGES] [--event-types EVENT_TYPES] [--apply] [--output OUTPUT] [--json]
+```
+
+| Argument | Description |
+|---|---|
+| `--report` `REPORT` | Context packet eval JSON report (required) |
+| `--threshold` `THRESHOLD` | Similarity threshold (default `0.72`) |
+| `--max-connections-per-source` `MAX_CONNECTIONS_PER_SOURCE` | (default `1`) |
+| `--max-edges` `MAX_EDGES` | (default `10`) |
+| `--event-types` `EVENT_TYPES` | Comma-separated source event types to consider |
+| `--apply` | Write edges. |
+| `--output` `OUTPUT` | Save backfill manifest JSON |
+| `--json` | Output as JSON |
+
+### `cairn diagnose-context-packet`
+
+Explain context packet misses from an eval report
+
+```
+cairn diagnose-context-packet [-h] --report REPORT [--limit LIMIT] [--include-hits] [--output OUTPUT] [--json]
+```
+
+| Argument | Description |
+|---|---|
+| `--report` `REPORT` | Context packet eval JSON report (required) |
+| `--limit` `LIMIT` | Max probes to diagnose (default `10`) |
+| `--include-hits` | Diagnose hits as well as misses |
+| `--output` `OUTPUT` | Save diagnosis JSON |
+| `--json` | Output as JSON |
+
+### `cairn maintain-context-packet`
+
+Run packet eval plus capped miss backfill.
+
+```
+cairn maintain-context-packet [-h] --artifact-prefix ARTIFACT_PREFIX [--sample-size SAMPLE_SIZE] [--budget-tokens BUDGET_TOKENS] [--mode {before_edit,planning,debug,review,command}] [--seed SEED] [--probe-cache PROBE_CACHE] [--threshold THRESHOLD] [--max-connections-per-source MAX_CONNECTIONS_PER_SOURCE] [--max-edges MAX_EDGES] [--event-types EVENT_TYPES] [--apply] [--re-eval] [--json]
+```
+
+| Argument | Description |
+|---|---|
+| `--artifact-prefix` `ARTIFACT_PREFIX` | Prefix for before/backfill/after artifacts (required) |
+| `--sample-size` `SAMPLE_SIZE` | (default `20`) |
+| `--budget-tokens` `BUDGET_TOKENS` | (default `800`) |
+| `--mode` | (one of `before_edit`, `planning`, `debug`, `review`, `command`; default `before_edit`) |
+| `--seed` `SEED` | (default `42`) |
+| `--probe-cache` `PROBE_CACHE` | Load/save fixed packet probe cache |
+| `--threshold` `THRESHOLD` | (default `0.72`) |
+| `--max-connections-per-source` `MAX_CONNECTIONS_PER_SOURCE` | (default `1`) |
+| `--max-edges` `MAX_EDGES` | (default `10`) |
+| `--event-types` `EVENT_TYPES` | Comma-separated source event types to consider |
+| `--apply` | Write edges |
+| `--re-eval` | Run an after eval when --apply is used |
+| `--json` | Output as JSON |

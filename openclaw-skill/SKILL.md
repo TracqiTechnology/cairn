@@ -13,11 +13,11 @@ Persistent memory for AI coding agents. Your agent remembers decisions, learns f
 ## Installation
 
 ```bash
-pip3 install cairn[server]
+pip3 install "cairn-memory[server]"
 cairn setup
 ```
 
-The `cairn setup` command auto-configures your MCP client (Claude Code, Cursor, Windsurf, or Zed). No API keys needed — runs fully local with CPU-only embeddings.
+The `cairn setup` command auto-configures your MCP client (Claude Code, Claude Desktop, Cursor, Windsurf, Cline, or Codex). No API keys needed — runs fully local with CPU-only embeddings.
 
 ## What It Does
 
@@ -28,22 +28,21 @@ Cairn gives your agent a persistent memory layer across coding sessions:
 - **Checkpoint/resume** lets you pause complex tasks and pick up later
 - **Semantic search** over all stored memories with contextual re-ranking
 
-## MCP Tools (12 tools)
+## MCP Tools
 
 | Tool | Purpose |
 |------|---------|
-| `cairn_welcome` | Session briefing with recent memories and profile |
+| `cairn_welcome` | Session briefing with recent memories and project context |
 | `cairn_protocol` | Retrieve operating rules and behavioral guidelines |
 | `cairn_store` | Store typed memory (decision, lesson, error, preference, summary) |
-| `cairn_query` | Semantic or phrase search with tag filters and re-ranking |
-| `cairn_lessons` | Cross-session lessons ranked by access count |
+| `cairn_query` | Semantic or phrase search with type, tag and entity filters. `event_type="lesson_learned"` recalls past lessons |
 | `cairn_profile` | Read or update the user profile |
 | `cairn_checkpoint` | Save task state for cross-session continuity |
 | `cairn_resume_task` | Resume a previously checkpointed task |
 | `cairn_memory` | Manage a specific memory (edit, delete, feedback, similar, traverse) |
 | `cairn_remind` | Set, list, or dismiss time-based reminders |
 | `cairn_maintain` | System housekeeping (health, consolidate, compact, backup, restore) |
-| `cairn_stats` | Analytics: type breakdown, session stats, weekly digest, access rates |
+| `cairn_stats` | Analytics: type breakdown, session stats, digest, access rates |
 
 ## Usage Pattern
 
@@ -59,6 +58,6 @@ During work:
 
 ## Links
 
-- PyPI: https://pypi.org/project/cairn/
+- PyPI: https://pypi.org/project/cairn-memory/
 - GitHub: https://github.com/TracqiTechnology/cairn
 - Website: https://tracqi.com
