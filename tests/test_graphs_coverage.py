@@ -2,8 +2,10 @@
 
 import math
 import sys
-import time
+import types
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
@@ -101,8 +103,36 @@ class TestResetEmbeddingState:
 # 3. _maybe_unload_model
 # ---------------------------------------------------------------------------
 
+class FakeClock:
+    """A monotonic clock the test advances by hand."""
+
+    def __init__(self, now: float):
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 class TestMaybeUnloadModel:
     """Test idle-timeout unloading and rate-limiting logic."""
+
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        """Replace the module's clock with one the test controls.
+
+        time.monotonic() counts from host boot, so on a freshly booted CI runner
+        it is under the 60 s rate-limit window and `now - _LAST_UNLOAD_CHECK`
+        (with _LAST_UNLOAD_CHECK = 0.0 to "force" a check) skipped the check.
+        That made the idle-unload test fail depending on how long the host had
+        been up. A fixed clock starting well past every window removes the
+        dependence on the host.
+        """
+        fake = FakeClock(now=10_000.0)
+        monkeypatch.setattr(graphs, "_time_module", types.SimpleNamespace(monotonic=fake.monotonic))
+        return fake
 
     def test_noop_when_no_model_loaded(self, monkeypatch):
         """Should return immediately if no model is loaded."""
@@ -112,35 +142,32 @@ class TestMaybeUnloadModel:
         # No crash, no state change
         assert graphs._EMBEDDING_MODEL is None
 
-    def test_rate_limited_check(self, monkeypatch):
+    def test_rate_limited_check(self, monkeypatch, clock):
         """Should skip check if called within the rate-limit interval."""
-        now = time.monotonic()
         monkeypatch.setattr(graphs, "_EMBEDDING_MODEL", "fake-model")
-        monkeypatch.setattr(graphs, "_LAST_EMBED_TIME", now - 9999)
+        monkeypatch.setattr(graphs, "_LAST_EMBED_TIME", clock.now - 9999)
         # Set last check to very recent — within interval
-        monkeypatch.setattr(graphs, "_LAST_UNLOAD_CHECK", now - 10)
+        monkeypatch.setattr(graphs, "_LAST_UNLOAD_CHECK", clock.now - 10)
         _maybe_unload_model()
         # Model should NOT be unloaded because rate limit blocks the check
         assert graphs._EMBEDDING_MODEL == "fake-model"
 
-    def test_no_unload_when_recently_active(self, monkeypatch):
+    def test_no_unload_when_recently_active(self, monkeypatch, clock):
         """Should not unload if last embed was recent (within idle timeout)."""
-        now = time.monotonic()
         monkeypatch.setattr(graphs, "_EMBEDDING_MODEL", "fake-model")
-        monkeypatch.setattr(graphs, "_LAST_EMBED_TIME", now - 60)  # 1 min ago
+        monkeypatch.setattr(graphs, "_LAST_EMBED_TIME", clock.now - 60)  # 1 min ago
         monkeypatch.setattr(graphs, "_LAST_UNLOAD_CHECK", 0.0)  # force check
         _maybe_unload_model()
         assert graphs._EMBEDDING_MODEL == "fake-model"
 
-    def test_unloads_after_idle_timeout(self, monkeypatch):
+    def test_unloads_after_idle_timeout(self, monkeypatch, clock):
         """Should unload model when idle exceeds timeout."""
-        now = time.monotonic()
         # The suite pins the idle window high (conftest) so real runs never
         # unload mid-suite; this test owns the window it is testing.
         monkeypatch.setenv("CAIRN_EMBED_IDLE_TIMEOUT_S", "600")  # read at use
         monkeypatch.setattr(graphs, "_EMBEDDING_MODEL", "fake-model")
         monkeypatch.setattr(graphs, "_EMBEDDING_BACKEND", "onnx")
-        monkeypatch.setattr(graphs, "_LAST_EMBED_TIME", now - 700)  # > 600s idle
+        monkeypatch.setattr(graphs, "_LAST_EMBED_TIME", clock.now - 700)  # > 600s idle
         monkeypatch.setattr(graphs, "_LAST_UNLOAD_CHECK", 0.0)  # force check
         graphs._EMBEDDING_CACHE["key1"] = [0.1, 0.2]
         _maybe_unload_model()
@@ -149,7 +176,20 @@ class TestMaybeUnloadModel:
         assert graphs._LAST_EMBED_TIME == 0.0
         assert len(graphs._EMBEDDING_CACHE) == 0
 
-    def test_skips_when_last_embed_time_zero(self, monkeypatch):
+    def test_idle_unload_waits_for_the_next_check_window(self, monkeypatch, clock):
+        """An idle model survives a check inside the 60 s window and goes at the next one."""
+        monkeypatch.setenv("CAIRN_EMBED_IDLE_TIMEOUT_S", "600")
+        monkeypatch.setattr(graphs, "_EMBEDDING_MODEL", "fake-model")
+        monkeypatch.setattr(graphs, "_EMBEDDING_BACKEND", "onnx")
+        monkeypatch.setattr(graphs, "_LAST_EMBED_TIME", clock.now - 700)
+        monkeypatch.setattr(graphs, "_LAST_UNLOAD_CHECK", clock.now - 59)
+        _maybe_unload_model()
+        assert graphs._EMBEDDING_MODEL == "fake-model"  # 59 s since the last check
+        clock.advance(1)
+        _maybe_unload_model()
+        assert graphs._EMBEDDING_MODEL is None  # 60 s since the last check
+
+    def test_skips_when_last_embed_time_zero(self, monkeypatch, clock):
         """Should not unload if _LAST_EMBED_TIME is 0.0 (never used)."""
         monkeypatch.setattr(graphs, "_EMBEDDING_MODEL", "fake-model")
         monkeypatch.setattr(graphs, "_LAST_EMBED_TIME", 0.0)
