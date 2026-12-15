@@ -109,7 +109,7 @@ The model auto-unloads after 10 minutes without queries. The health check critic
 
 **Symptom**: Claude Code hooks don't trigger Cairn (no memory capture, no coordination).
 
-**Cause**: The hook daemon (`hook_server.py`) isn't running or can't be reached via its Unix Domain Socket.
+**Cause**: The hook daemon (`src/cairn/server/hook_server/`) isn't running or can't be reached via its Unix Domain Socket.
 
 **Solutions**:
 

@@ -11,14 +11,12 @@ Cairn stores all data locally. Here's where everything lives:
 
 | Path | Purpose |
 |------|---------|
-| `~/.cairn/cairn.db` | SQLite database (memories, coordination, entities) |
+| `~/.cairn/cairn.db` | SQLite database (memories, reminders, edges) |
 | `~/.cairn/profile.json` | User profile (greeting name, timezone, role) |
-| `~/.cairn/secrets.json` | Router API keys (chmod 600, never committed) |
+| `~/.cairn/secrets.json` | Optional LLM API keys (chmod 600, never committed) |
 | `~/.cairn/hooks.log` | Hook error log (for debugging hook failures) |
-| `~/.cairn/documents/` | Drop folder for auto-ingestion (knowledge base) |
 | `~/.cairn/backups/` | Automatic weekly backups |
-| `~/.cache/cairn/models/bge-small-en-v1.5-onnx/` | Primary ONNX embedding model |
-| `~/.cache/cairn/models/all-MiniLM-L6-v2-onnx/` | Fallback embedding model |
+| `~/.cache/cairn/` | Embedding and reranker models (`CAIRN_CACHE` moves it) |
 
 !!! tip "Portable storage"
     Set the `CAIRN_HOME` environment variable to move the storage directory anywhere. The cache directory for models stays at `~/.cache/cairn/` regardless.
@@ -48,11 +46,11 @@ This tells Claude Code how to spawn the Cairn MCP server.
 
 ### `~/.claude/settings.json` — Hook entries
 
-Adds 7 hook entries that power automatic memory capture, surfacing, and coordination. See the [Hooks](#hooks) section below for details.
+Adds the hook entries that power automatic memory capture and surfacing. See the [Hooks](#hooks) section below for details.
 
 ### `~/.claude/CLAUDE.md` — Agent instructions
 
-Adds a managed block between `<!-- Cairn:BEGIN -->` and `<!-- Cairn:END -->` markers with instructions for using memory and coordination tools. This block is updated on each `cairn setup` run.
+Adds a managed block between `<!-- Cairn:BEGIN -->` and `<!-- Cairn:END -->` markers with instructions for using the memory tools. This block is updated on each `cairn setup` run.
 
 ## Environment variables
 
@@ -77,44 +75,39 @@ Adds a managed block between `<!-- Cairn:BEGIN -->` and `<!-- Cairn:END -->` mar
 
 ## Hooks
 
-Cairn uses 7 hook processes (batched from 11 handlers) that run automatically during Claude Code sessions. All hooks are **fail-open** — if a hook errors, it logs to `~/.cairn/hooks.log` and lets the operation proceed.
+Cairn registers these hooks for Claude Code. All hooks are **fail-open**: if a hook errors, it logs to `~/.cairn/hooks.log` and lets the operation proceed. The registration lives in `src/cairn/data/hooks-core.json`.
 
-| # | Hook Event | Trigger | What it does |
-|---|-----------|---------|--------------|
-| 1 | `SessionStart` | Session opens | Delivers welcome briefing, registers coordination session, syncs git state, resumes checkpointed tasks |
-| 2 | `Stop` | Session closes | Captures session summary, deregisters session, releases all file and branch claims |
-| 3 | `UserPromptSubmit` | Every user message | Auto-captures decisions and lessons from conversation patterns |
-| 4 | `PostToolUse` (Edit/Write) | After file edits | Surfaces relevant memories, sends coordination heartbeat, auto-claims edited file |
-| 5 | `PostToolUse` (Bash/Read) | After bash/read | Surfaces relevant memories, sends coordination heartbeat |
-| 6 | `PreToolUse` (Bash) | Before bash commands | Guards against git push divergence and unclaimed branch pushes |
-| 7 | `PreToolUse` (Edit/Write) | Before file edits | Guards against editing files claimed by other agents, checks task assignment |
+| Event | Hook | What it does |
+|-------|------|--------------|
+| `SessionStart` | `session_start` | Opens the session with a briefing of recent context |
+| `UserPromptSubmit` | `auto_capture`, `surface_prompt` | Captures decisions and preferences from prompts; surfaces memories that match the prompt |
+| `PostToolUse` (Edit, Write, NotebookEdit, Bash, Read) | `surface_memories` | Surfaces relevant memories; captures failed commands |
+| `PostToolUseFailure` (Bash) | `surface_error` | Matches the failing command's error against error patterns and lessons |
+| `PostToolUse` (ExitPlanMode) | `surface_plan` | Surfaces memories that match the approved plan |
+| `PreCompact` | `pre_compact_capture` | Stores a session digest before compaction |
+| `Stop` | `assistant_capture`, `session_stop`, `lessons_prompt` | Once per substantial session, asks the agent to propose edits to the repo's CLAUDE.md, docs or LESSONS.md (the `cairn-lessons` skill) |
+| `SessionEnd` | `session_end` | Stores a final digest and distills the session into a reusable template |
 
 ### Disabling hooks
 
-To disable a specific hook, remove its entry from `~/.claude/settings.json`. To disable all hooks:
+To disable a specific hook, remove its entry from `~/.claude/settings.json`. To disable them all, remove every Cairn entry from that file. To reinstall them later, run:
 
 ```bash
-cairn setup --uninstall-hooks
-```
-
-To reinstall them later:
-
-```bash
-cairn setup --install-hooks
+cairn setup --hooks-only
 ```
 
 !!! warning "Disabling hooks reduces functionality"
-    Without hooks, Cairn still works as an MCP tool server — you can manually query and store memories. But automatic capture, surfacing, coordination guards, and session management won't function.
+    Without hooks, Cairn still works as an MCP tool server — you can manually query and store memories. But automatic capture, surfacing, and session summaries won't function.
 
 ## MCP server
 
 Cairn runs as a **stdio MCP server** spawned by Claude Code on demand. Key characteristics:
 
-- **Transport**: stdio (stdin/stdout JSON-RPC). No network ports, no HTTP.
+- **Transport**: stdio (stdin/stdout JSON-RPC) by default, with no network ports. `CAIRN_TRANSPORT` selects the HTTP daemon instead.
 - **Lifecycle**: Claude Code spawns the server process when it first needs an Cairn tool. The server stays alive for the duration of the session.
 - **Idle timeout**: Auto-shuts down after 1 hour (3600s) of inactivity. Configurable via `CAIRN_IDLE_TIMEOUT`.
-- **Memory**: ~31MB at startup, ~337MB after first query (loads ONNX embedding model into RAM).
-- **Tool count**: Up to 70 tools depending on installed extras (24 memory + 28 coordination + 10 router + 8 entity).
+- **Memory**: each stdio session loads its own copy of the embedder, which takes 1.2–1.6 GB. The README describes running one shared HTTP daemon instead.
+- **Tool count**: 15 tools, of which six are listed by default. See the [MCP tools reference](../reference/mcp-tools.md).
 
 ### Checking server status
 
@@ -126,62 +119,20 @@ cairn doctor
 ps aux | grep cairn.server.mcp_server
 ```
 
-## Router configuration (optional)
-
-If you installed `cairn[router]`, configure API keys in `~/.cairn/secrets.json`:
-
-```json
-{
-  "anthropic_api_key": "<anthropic-api-key>",
-  "openai_api_key": "<openai-api-key>",
-  "google_api_key": "<google-api-key>",
-  "groq_api_key": "<groq-api-key>",
-  "xai_api_key": "<xai-api-key>"
-}
-```
-
-!!! warning "Protect your secrets"
-    `cairn setup` creates `secrets.json` with `chmod 600` (owner read/write only). Never commit this file to version control.
-
-You can also set API keys as environment variables:
-
-```bash
-export ANTHROPIC_API_KEY="<anthropic-api-key>"
-export OPENAI_API_KEY="<openai-api-key>"
-export GOOGLE_API_KEY="<google-api-key>"
-export GROQ_API_KEY="<groq-api-key>"
-export XAI_API_KEY="<xai-api-key>"
-```
-
-## Cloud sync configuration (optional)
-
-If you installed `cairn[cloud]`, configure Supabase credentials:
-
-```bash
-cairn cloud setup
-```
-
-This prompts for your Supabase URL and anon key, stored in `~/.cairn/secrets.json`. Sync runs automatically:
-
-- **Pull**: Once per day at session start
-- **Push**: At session end after `sync_all`
-
 ## Auto-maintenance
 
 Cairn runs background maintenance tasks on a schedule, tracked by marker files in `~/.cairn/`:
 
 | Task | Cadence | Marker file | What it does |
 |------|---------|-------------|--------------|
-| Consolidate | 7 days | `last-consolidate` | Prunes stale low-value memories, caps session summaries |
-| Compact | 14 days | `last-compact` | Merges similar memories into consolidated nodes |
+| Consolidate | 3 days | `last-consolidate` | Prunes stale low-value memories, caps session summaries |
+| Compact | 3 days | `last-compact` | Merges similar memories into consolidated nodes |
 | Backup | 7 days | `last-backup` | Exports full database to `~/.cairn/backups/` |
 | Doctor | 7 days | `last-doctor` | Runs health checks, logs warnings |
-| Cloud pull | 1 day | `last-cloud-pull` | Syncs from Supabase (if configured) |
-| Cloud push | per session | `last-cloud-push` | Syncs to Supabase at session end |
 
 All maintenance runs at session start and is non-blocking.
 
 ## Next steps
 
 - **[Quickstart](quickstart.md)** — Try Cairn hands-on with your first memories.
-- **[MCP Tools Reference](../reference/mcp-tools.md)** — Full documentation for all 70 MCP tools.
+- **[MCP Tools Reference](../reference/mcp-tools.md)** — Every registered MCP tool with its parameters.

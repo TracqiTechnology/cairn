@@ -7,74 +7,36 @@ description: Install Cairn and set up persistent memory for Claude Code
 
 ## Install from PyPI
 
-=== "Core (memory + coordination)"
+=== "Core"
 
     ```bash
-    pip install cairn
+    pip install "cairn-memory[server]"
     ```
 
-    Includes all 24 memory tools and 28 coordination tools. This is everything most users need.
+    Installs the MCP server, the hooks, and the `cairn` command. This is everything most users need.
 
-=== "With LLM routing"
+=== "With encryption extras"
 
     ```bash
-    pip install cairn[router]
+    pip install "cairn-memory[encrypt]"
     ```
 
-    Adds 10 routing tools to send prompts to the optimal model across Anthropic, OpenAI, Google, Groq, and xAI.
-
-=== "With entity registry"
-
-    ```bash
-    pip install cairn[entity]
-    ```
-
-    Adds 8 entity tools for tracking companies, LLCs, and organizational structures. Includes encryption support.
-
-=== "With PDF ingestion"
-
-    ```bash
-    pip install cairn[knowledge-pdf]
-    ```
-
-    Adds document ingestion with Docling for high-quality PDF extraction with native markdown output.
-
-    For a lighter alternative using pdfplumber only:
-
-    ```bash
-    pip install cairn[knowledge-pdf-lite]
-    ```
-
-=== "With encryption"
-
-    ```bash
-    pip install cairn[encrypt]
-    ```
-
-    Adds AES-256 encrypted secure profile storage with macOS Keychain integration.
-
-=== "With cloud sync"
-
-    ```bash
-    pip install cairn[cloud]
-    ```
-
-    Adds Supabase cloud sync for cross-device memory sharing.
+    Adds `cryptography` and `keyring` for encryption at rest.
 
 === "Everything"
 
     ```bash
-    pip install cairn[full]
+    pip install "cairn-memory[full]"
     ```
 
-    Installs all optional modules: router, entity, knowledge-pdf, encrypt, and cloud.
+    Installs the `server` and `encrypt` extras together.
 
 ## Install from source
 
 ```bash
 git clone https://github.com/TracqiTechnology/cairn.git
 cd cairn
-pip install -e ".[dev]"
+pip install -e ".[server,dev]"
 cairn setup
 ```
 
@@ -85,8 +47,8 @@ The `[dev]` extra includes test dependencies (pytest, ruff, etc.) in addition to
 | Requirement | Details |
 |-------------|---------|
 | **Python** | 3.11 or higher |
-| **Disk** | ~90MB for the BGE-Small ONNX embedding model |
-| **RAM** | ~31MB at startup, ~337MB after first query (CPU-only ONNX inference) |
+| **Disk** | About 570 MB for the `gte-modernbert-base` embedding model |
+| **RAM** | 1.2–1.6 GB per stdio session once the embedder loads (see the README for the shared HTTP daemon) |
 | **OS** | macOS, Linux (Windows untested) |
 | **Claude Code** | Required for MCP integration and hooks |
 
@@ -101,10 +63,10 @@ cairn setup
 This performs 5 steps:
 
 1. **Creates `~/.cairn/`** — The storage directory for your database, profile, secrets, and logs.
-2. **Downloads the ONNX embedding model** — Fetches `bge-small-en-v1.5` (~90MB) to `~/.cache/cairn/models/` for local semantic search. No API calls needed.
+2. **Prepares the embedding model** — `gte-modernbert-base` (about 570 MB) downloads on first use; `cairn setup --download-model` fetches it and the reranker now. Search runs locally with no API calls.
 3. **Registers the MCP server** — Adds an `cairn` entry to `~/.claude.json` so Claude Code can spawn Cairn on demand via stdio transport.
-4. **Installs hooks** — Adds 7 hook entries to `~/.claude/settings.json` for automatic memory capture, surfacing, coordination, and guard rails.
-5. **Updates CLAUDE.md** — Adds a managed `<!-- Cairn:BEGIN -->` block to `~/.claude/CLAUDE.md` with instructions for using memory and coordination tools.
+4. **Installs hooks** — Adds the Cairn hooks to `~/.claude/settings.json` for automatic memory capture and surfacing (see the README's hook table).
+5. **Updates CLAUDE.md** — Adds a managed `<!-- Cairn:BEGIN -->` block to `~/.claude/CLAUDE.md` with instructions for using the memory tools.
 
 !!! tip "Setup is idempotent"
     You can run `cairn setup` multiple times safely. It will update existing configuration without duplicating entries.
@@ -127,13 +89,13 @@ This checks:
 Example output:
 
 ```
-Cairn Doctor — v0.6.1
-─────────────────────
+Cairn Doctor
+────────────
 [OK] Python 3.12.4
 [OK] Database: ~/.cairn/cairn.db (254 memories)
-[OK] Embedding model: bge-small-en-v1.5-onnx
+[OK] Embedding model: gte-modernbert-base
 [OK] MCP server registered in ~/.claude.json
-[OK] 7 hooks installed in ~/.claude/settings.json
+[OK] Hooks installed in ~/.claude/settings.json
 [OK] CLAUDE.md has Cairn block
 
 All checks passed.
@@ -148,7 +110,7 @@ To remove Cairn completely:
 
 ```bash
 cairn setup --uninstall   # Removes hooks, MCP entry, and CLAUDE.md block
-pip uninstall cairn
+pip uninstall cairn-memory
 rm -rf ~/.cairn            # Delete all stored memories (irreversible)
 rm -rf ~/.cache/cairn      # Delete cached embedding models
 ```
