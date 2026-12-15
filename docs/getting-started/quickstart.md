@@ -92,7 +92,7 @@ cairn stats
 
 ## What happens automatically
 
-Cairn's 7 hook processes run in the background during every Claude Code session. Here's what they do without any action from you:
+Cairn's hooks run in the background during every Claude Code session. Here's what they do without any action from you:
 
 ### Session start
 
@@ -113,28 +113,11 @@ When you edit or read files, Cairn surfaces relevant memories:
 [MEMORY] (5 days ago) Lesson: retry logic needs exponential backoff with jitter
 ```
 
-### File claims (multi-agent)
-
-When you edit a file, Cairn automatically claims it so other agents know not to touch it. When another agent already owns a file, you'll see a warning before the edit proceeds.
-
 ### Session end
 
-When you close the session, Cairn captures a summary of what was accomplished and releases all file and branch claims.
-
-## Multi-agent coordination
-
-If you run multiple Claude Code sessions on the same project, Cairn keeps them from stepping on each other:
-
-```
-[COORD] Team (2 active):
-  Maple (you) — working on src/auth.ts
-  Cedar — working on src/api/routes.ts
-```
-
-File claims, branch ownership, and task assignments all happen through the hook system. See the [Coordination guide](../guides/coordination.md) for details.
+When you close the session, Cairn captures a summary of what was accomplished.
 
 ## Next steps
 
 - **[Configuration](configuration.md)** — Customize storage paths, hooks, and environment variables.
-- **[MCP Tools Reference](../reference/mcp-tools.md)** — All 70 MCP tools with parameters.
-- **[Coordination guide](../guides/coordination.md)** — Deep dive into multi-agent workflows.
+- **[MCP Tools Reference](../reference/mcp-tools.md)** — Every registered MCP tool with its parameters.

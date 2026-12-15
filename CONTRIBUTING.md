@@ -7,7 +7,7 @@ Thanks for your interest in contributing to Cairn!
 ```bash
 git clone https://github.com/TracqiTechnology/cairn.git
 cd cairn
-pip install -e ".[dev]"
+pip install -e ".[server,dev]"
 cairn setup
 ```
 
@@ -16,7 +16,7 @@ cairn setup
 ```bash
 pytest tests/                          # All tests
 pytest tests/ --cov=cairn              # With coverage
-pytest tests/test_bridge.py -v         # Single file
+pytest tests/test_decay.py -v          # Single file
 ruff check src/ tests/                 # Lint
 ```
 
@@ -36,13 +36,13 @@ ruff check src/ tests/                 # Lint
 
 ## Architecture
 
-- `src/cairn/bridge.py` — Public API (start here for new features)
-- `src/cairn/sqlite_store.py` — Storage layer (SQLite + sqlite-vec + FTS5)
+- `src/cairn/bridge/` — Public API: store, query, ingest, maintenance and welcome logic (start here for new features)
+- `src/cairn/sqlite_store/` — Storage layer (SQLite + sqlite-vec + FTS5)
+- `src/cairn/schema.py` — Schema creation and migrations
+- `src/cairn/server/registry.py` — The MCP tool table; add a `ToolSpec` here to add a tool
 - `src/cairn/server/handlers.py` — MCP tool handlers
-- `src/cairn/server/hook_server.py` — Daemon hook handlers
-- `src/cairn/coordination.py` — Multi-agent coordination
-- `src/cairn/server/coord_handlers.py` — Coordination MCP handlers
-- `tests/` — 1538+ tests across 39 files
+- `src/cairn/server/hook_server/` — Hook daemon handlers
+- `tests/` — The pytest suite
 
 ## Reporting Issues
 

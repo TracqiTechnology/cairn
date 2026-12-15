@@ -3,17 +3,17 @@
 These are the authoritative sources for this repository. The canonical agent skills read
 this file before they plan, implement or review.
 
-Much of `docs/` predates the README rewrite of 2026-07-21 and the consolidation of the MCP tool
+Some of `docs/` predates the README rewrite of 2026-07-21 and the consolidation of the MCP tool
 set. Where `docs/` and the code disagree, trust the code: `src/cairn/server/registry.py` defines
 the tools, and the README lists them. The Notes column flags the known cases.
 
 | Topic | Path or command | Notes |
 |---|---|---|
-| Architecture overview | [../README.md](../README.md#how-it-works), [architecture.md](architecture.md) | The README is current. `architecture.md` has the search pipeline, memory lifecycle, embedding system, hook system and database schema, but its "70 tools" figure is out of date |
-| Boundary and layering rules | none | `CONTRIBUTING.md#architecture` lists key modules, but names `bridge.py`, `sqlite_store.py`, `coordination.py` and `server/hook_server.py`, which are now the packages `src/cairn/bridge/`, `src/cairn/sqlite_store/` and `src/cairn/server/hook_server/` (and no coordination module exists). Use `src/cairn/` |
+| Architecture overview | [../README.md](../README.md#how-it-works), [architecture.md](architecture.md) | The README is current. `architecture.md` covers the search pipeline, memory lifecycle, embedding system, graph, hook system and database schema, and matches the code |
+| Boundary and layering rules | none | [../CONTRIBUTING.md](../CONTRIBUTING.md#architecture) lists the key modules. The one import rule written down is in the `registry.py` docstring: `registry` imports `handlers`, and `handlers` never imports `registry` at load time |
 | ADRs | none | |
-| Contracts (API, events, DB schema, shared types) | [../README.md](../README.md#mcp-tools), [../src/cairn/server/registry.py](../src/cairn/server/registry.py), [../src/cairn/schema.py](../src/cairn/schema.py), [../server.json](../server.json), [../src/cairn/data/hooks-core.json](../src/cairn/data/hooks-core.json) | The tool table (16 in code; the README says 15 and a condensed mode that lists six), the SQLite schema, the registry manifest and the hook registration. [reference/mcp-tools.md](reference/mcp-tools.md) describes about 80 tools that no longer exist; [reference/cli.md](reference/cli.md) and [reference/python-api.md](reference/python-api.md) predate the same rewrite, so check them against `cairn --help` and `src/cairn/bridge/` |
-| Domain knowledge | [../README.md](../README.md), [guides/](guides/), [rrf-scoring-analysis.md](rrf-scoring-analysis.md), [memory-benchmarks-landscape-2026.md](memory-benchmarks-landscape-2026.md), [security.md](security.md), [troubleshooting.md](troubleshooting.md) | Memory types, scoring and decay, hooks, configuration. [guides/coordination.md](guides/coordination.md) and the entity and oracle guides describe tools that were removed; the README says Cairn has no coordination layer |
+| Contracts (API, events, DB schema, shared types) | [../README.md](../README.md#mcp-tools), [../src/cairn/server/registry.py](../src/cairn/server/registry.py), [../src/cairn/schema.py](../src/cairn/schema.py), [../server.json](../server.json), [../src/cairn/data/hooks-core.json](../src/cairn/data/hooks-core.json) | The tool table (16 in code; the README says 15 and a condensed mode that lists six), the SQLite schema, the registry manifest and the hook registration. [reference/mcp-tools.md](reference/mcp-tools.md) is generated from the registry and lists the 15 composite tools, the 2 meta-tools, the context tools and the 23 callable-only aliases; [reference/cli.md](reference/cli.md) and [reference/python-api.md](reference/python-api.md) predate the same rewrite, so check them against `cairn --help` and `src/cairn/bridge/` |
+| Domain knowledge | [../README.md](../README.md), [guides/](guides/), [rrf-scoring-analysis.md](rrf-scoring-analysis.md), [memory-benchmarks-landscape-2026.md](memory-benchmarks-landscape-2026.md), [security.md](security.md), [troubleshooting.md](troubleshooting.md) | Memory types, scoring and decay, hooks, configuration. The entity, knowledge, oracle, profile and router guides describe modules that are not in this build; the README says Cairn has no coordination layer |
 | Design system: overview | none | Library, CLI and MCP server with no GUI |
 | Design system: tokens | none | |
 | Design system: components | none | |
