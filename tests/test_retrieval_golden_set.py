@@ -117,6 +117,19 @@ def _query_ids(store, query_text, limit=10, **kwargs):
 class TestTypeWeightRanking:
     """Constraint (3.0) > decision (2.0) > session_summary (1.2)."""
 
+    @pytest.fixture(autouse=True)
+    def _fused_order(self, monkeypatch):
+        """Rank by the fused score, where the event-type weights are applied.
+
+        With the cross-encoder on (the default), the top candidates are
+        re-ordered by cosine + 0.01 x CE logit + 0.05 x ln(prior), and the prior
+        leaves the type weight out on purpose (see _RELEVANCE_PRIOR_WEIGHT in
+        sqlite_store/_query.py). Two near-paraphrases then differ by a few
+        thousandths of a logit, and the CE reads each row's created_at (to the
+        microsecond) in its input, so wall-clock noise decided the order.
+        """
+        monkeypatch.setenv("CAIRN_CROSS_ENCODER", "0")
+
     def test_constraint_ranks_above_decision(self):
         store = _get_store()
         d_id = _insert_memory(
@@ -166,6 +179,38 @@ class TestTypeWeightRanking:
         ids = _query_ids(store, "test suite deployment production", include_infrastructure=True)
         assert c_id in ids and s_id in ids, f"Both should be returned, got {ids}"
         assert ids.index(c_id) < ids.index(s_id)
+
+    # Write times (microsecond digits differ) that, with the cross-encoder on,
+    # made the reranker prefer the session summary by a few thousandths of a logit.
+    @pytest.mark.parametrize(
+        "constraint_written, summary_written",
+        [
+            ("2026-12-15T17:04:23.624455+00:00", "2026-12-15T17:04:23.625247+00:00"),
+            ("2026-12-15T17:04:23.638758+00:00", "2026-12-15T17:04:23.640712+00:00"),
+            ("2026-12-15T17:04:23.267459+00:00", "2026-12-15T17:04:23.268000+00:00"),
+            ("2026-12-15T17:04:23.348856+00:00", "2026-12-15T17:04:23.350633+00:00"),
+        ],
+    )
+    def test_constraint_ranks_above_session_summary_at_any_write_time(
+        self, constraint_written, summary_written
+    ):
+        """The type-weight order must not depend on when the rows were written."""
+        store = _get_store()
+        c_id = _insert_memory(
+            store,
+            "Full test suite must pass before any deployment to production environments",
+            "constraint",
+        )
+        s_id = _insert_memory(
+            store,
+            "The test suite should always pass before deployment to production is allowed",
+            "session_summary",
+        )
+        _set_timestamps(store, c_id, created_at=constraint_written)
+        _set_timestamps(store, s_id, created_at=summary_written)
+        ids = _query_ids(store, "test suite deployment production", include_infrastructure=True)
+        assert c_id in ids and s_id in ids, f"Both should be returned, got {ids}"
+        assert ids.index(c_id) < ids.index(s_id), "Constraint (3.0) should rank above session_summary (1.2)"
 
 
 # ============================================================================
