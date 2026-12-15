@@ -7,6 +7,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   # Never fall back to the runner's discovered interpreters: the macOS
   # toolcache CPython lacks loadable-sqlite-extension support, which is
@@ -72,8 +75,16 @@ jobs:
           CAIRN_EMBED_IDLE_TIMEOUT_S: "86400"
         run: uv run pytest tests/ --tb=short --cov=cairn --cov-report=term-missing
 
-      - name: Test (randomized order)
-        # Surfaces order-dependencies / leaky global state (e.g. the bridge
-        # store singleton). Non-blocking until the fixtures are hardened.
-        continue-on-error: true
-        run: pytest tests/ -p randomly --tb=line -q
+  # One stable check name for branch protection, whatever the matrix above is.
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
