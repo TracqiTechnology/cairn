@@ -101,6 +101,15 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   and PRs can't tell a later agent.
 
 ### Fixed
+- **Two processes downloading the same model could install a corrupt file.**
+  Every download streamed into one shared `<file>.tmp`, and the checksum was
+  taken from the bytes received rather than from the file on disk, so a second
+  download truncating the temp file mid-stream went unnoticed and the damaged
+  file was renamed into place. The reranker is fetched lazily on first use, so
+  concurrent first runs hit this. Each download now writes its own temp file,
+  hashes it from disk before the atomic rename, and removes it on every
+  failure path. Temp files left by a killed download are removed on the next
+  download of that file.
 - **Decisions and lessons stored under a checkout path were invisible to every
   scoped query.** `cairn_store(project="/path/to/MxT")` stored the slug, then
   `auto_capture` rewrote the row (observation compression, for decisions,
