@@ -92,7 +92,7 @@ jobs:
           CAIRN_EMBED_IDLE_TIMEOUT_S: "86400"
           BASE: ${{ github.event.pull_request.base.sha }}
         run: >
-          uvx --from git+https://github.com/TracqiTechnology/Skyhook@v0.5.0
+          uvx --from git+https://github.com/TracqiTechnology/Skyhook@v0.7.0
           skyhook affected --base "$BASE" --tool python --run --through "uv run"
 
       - name: Test
