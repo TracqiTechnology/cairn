@@ -27,6 +27,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # to find where a pull request started
 
       # uv-managed python-build-standalone interpreters: setup-python's
       # recent macOS builds ship CPython without loadable-sqlite-extension
@@ -82,7 +84,19 @@ jobs:
       - name: Lint
         run: uv run ruff check src/
 
+      # A pull request runs the tests that reach its change (https://github.com/TracqiTechnology/Skyhook),
+      # and all of them for a workflow or pyproject.toml change, or when Skyhook can't tell.
+      - name: Test what changed
+        if: github.event_name == 'pull_request'
+        env:
+          CAIRN_EMBED_IDLE_TIMEOUT_S: "86400"
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: >
+          uvx --from git+https://github.com/TracqiTechnology/Skyhook@v0.7.0
+          skyhook affected --base "$BASE" --tool python --run --through "uv run"
+
       - name: Test
+        if: github.event_name != 'pull_request'
         # No -x: run the whole suite so one failure doesn't mask others.
         # Coverage is reported (not gated yet) to establish a baseline.
         env:
