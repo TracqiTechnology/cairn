@@ -90,9 +90,9 @@ jobs:
         run: uv run --no-sync ruff check src/
 
       # A pull request, and the push to main that lands it, run the tests that reach the change
-      # (https://github.com/TracqiTechnology/Skyhook). All of them run for a workflow or
-      # pyproject.toml change, when Skyhook can't tell, and when there is nothing to compare with
-      # (a run started by hand).
+      # (https://github.com/TracqiTechnology/Skyhook). All of them run for a pyproject.toml change,
+      # when Skyhook can't tell, and when there is nothing to compare with (a run started by hand).
+      # A change to this file alone does not run them all: start a run by hand for that.
       - name: Test what changed
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
