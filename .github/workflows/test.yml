@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: read
+  actions: read  # to find what an earlier run passed
 
 env:
   # Never fall back to the runner's discovered interpreters: the macOS
@@ -87,19 +88,16 @@ jobs:
         run: uv run --no-sync python -c "from cairn.model_download import download_model; download_model('ms-marco-MiniLM-L-6-v2', quiet=True)"
 
       - name: Lint
+        if: github.event_name != 'push'
         run: uv run --no-sync ruff check src/
 
-      # A pull request, and the push to main that lands it, run the tests that reach the change
-      # (https://github.com/TracqiTechnology/Skyhook). All of them run for a pyproject.toml change,
-      # when Skyhook can't tell, and when there is nothing to compare with (a run started by hand).
-      # A change to this file alone does not run them all: start a run by hand for that.
+      # The tests that reach the change, once: the push that lands a pull request leaves out what
+      # passed there. All of them run when Skyhook can't tell, and when started by hand.
       - name: Test what changed
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then what=(--base "$BASE"); else what=(--all); fi
-          uvx --from git+https://github.com/TracqiTechnology/Skyhook@v0.7.1 \
-            skyhook affected "${what[@]}" --tool python --run --through "uv run --no-sync"
+        uses: TracqiTechnology/Skyhook/affected@v0
+        with:
+          tools: python
+          through: uv run --no-sync
 
   # One stable check name for branch protection, whatever the matrix above is.
   ci-ok:
