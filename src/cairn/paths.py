@@ -29,7 +29,7 @@ def db_path() -> Path:
 
 
 def hooks_log() -> Path:
-    return cairn_home() / "hooks.log"
+    return cairn_home().joinpath("hooks.log")
 
 
 def cache_dir() -> Path:
