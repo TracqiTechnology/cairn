@@ -9,12 +9,14 @@ on:
 
 permissions:
   contents: read
+  actions: read  # to find what an earlier run passed
 
 env:
   # Never fall back to the runner's discovered interpreters: the macOS
   # toolcache CPython lacks loadable-sqlite-extension support, which is
   # the whole reason this workflow manages its own Python.
   UV_PYTHON_PREFERENCE: only-managed
+  CAIRN_EMBED_IDLE_TIMEOUT_S: "86400"
 
 jobs:
   test:
@@ -28,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0  # to find where a pull request started
+          fetch-depth: 0  # to find what the change is compared with
 
       # uv-managed python-build-standalone interpreters: setup-python's
       # recent macOS builds ship CPython without loadable-sqlite-extension
@@ -39,12 +41,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      # `uv venv` and `uv run --no-sync` throughout: a plain `uv run` writes a uv.lock this
+      # repository doesn't keep, and Skyhook would read it as a change to the dependencies.
+      - name: Install dependencies
+        run: |
+          uv venv
+          uv pip install -e ".[dev,server]"
+
       - name: Verify sqlite extension loading is available
         run: |
-          uv run python -c "import sqlite3; c = sqlite3.connect(':memory:'); c.enable_load_extension(True); print('sqlite extension loading OK')"
-
-      - name: Install dependencies
-        run: uv pip install -e ".[dev,server]"
+          uv run --no-sync python -c "import sqlite3; c = sqlite3.connect(':memory:'); c.enable_load_extension(True); print('sqlite extension loading OK')"
 
       - name: Cache embedding model
         uses: actions/cache@v6
@@ -79,29 +85,19 @@ jobs:
         # that is test_concurrent_multiprocess). Uses the product's own
         # downloader: the pinned release asset, every file sha256-verified, and
         # a no-op for files the cache already restored intact.
-        run: uv run python -c "from cairn.model_download import download_model; download_model('ms-marco-MiniLM-L-6-v2', quiet=True)"
+        run: uv run --no-sync python -c "from cairn.model_download import download_model; download_model('ms-marco-MiniLM-L-6-v2', quiet=True)"
 
       - name: Lint
-        run: uv run ruff check src/
+        if: github.event_name != 'push'
+        run: uv run --no-sync ruff check src/
 
-      # A pull request runs the tests that reach its change (https://github.com/TracqiTechnology/Skyhook),
-      # and all of them for a workflow or pyproject.toml change, or when Skyhook can't tell.
+      # The tests that reach the change, once: the push that lands a pull request leaves out what
+      # passed there. All of them run when Skyhook can't tell, and when started by hand.
       - name: Test what changed
-        if: github.event_name == 'pull_request'
-        env:
-          CAIRN_EMBED_IDLE_TIMEOUT_S: "86400"
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: >
-          uvx --from git+https://github.com/TracqiTechnology/Skyhook@v0.7.0
-          skyhook affected --base "$BASE" --tool python --run --through "uv run"
-
-      - name: Test
-        if: github.event_name != 'pull_request'
-        # No -x: run the whole suite so one failure doesn't mask others.
-        # Coverage is reported (not gated yet) to establish a baseline.
-        env:
-          CAIRN_EMBED_IDLE_TIMEOUT_S: "86400"
-        run: uv run pytest tests/ --tb=short --cov=cairn --cov-report=term-missing
+        uses: TracqiTechnology/Skyhook/affected@v0
+        with:
+          tools: python
+          through: uv run --no-sync
 
   # One stable check name for branch protection, whatever the matrix above is.
   ci-ok:
