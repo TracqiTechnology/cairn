@@ -5,6 +5,7 @@ Provides:
 - cross_encoder_score(query, passages) → list of relevance scores (or None)
 - Lazy model loading with circuit breaker (3 attempts, 5-min cooldown)
 - Env-var disable: CAIRN_CROSS_ENCODER=0
+- Time limit per call: CAIRN_CE_BUDGET_MS (default: none; the HTTP daemon sets one)
 - Precision selection: CAIRN_RERANKER_PRECISION=fp32|int8 (default: int8)
   fp32: full precision, ~2.3 GB on disk, ~2.5 GB RSS
   int8: quantized, ~571 MB on disk, ~650 MB RSS
@@ -19,6 +20,7 @@ import contextlib
 import io
 import logging
 import os
+import threading
 import time as _time_module
 from pathlib import Path
 from typing import Any
@@ -134,6 +136,79 @@ _FIRST_FAILURE_TIME: float = 0.0
 _CIRCUIT_BREAKER_COOLDOWN_S = 300  # 5 minutes
 
 
+_LOAD_LOCK = threading.Lock()  # one loader; everyone else waits for its result
+
+# --------------------------------------------------------------------------
+# Time limit
+# --------------------------------------------------------------------------
+# Scoring 20 passages takes ~2 CPU-seconds: 0.2 s of wall time on an idle
+# machine, several seconds on one that is also running builds. A caller of the
+# shared daemon would rather have the unreranked order than wait, so with
+# CAIRN_CE_BUDGET_MS set a call that runs out of time returns None, the same
+# answer as "no reranker". Limited calls take turns: side by side they only
+# slow each other past the limit. After one runs out, limited calls skip
+# reranking for a while, because the next would most likely run out too.
+
+_PAUSE_S = 30.0
+_paused_until: float = 0.0  # monotonic
+_TURN = threading.Lock()
+_thread_state = threading.local()
+
+
+@contextlib.contextmanager
+def without_time_limit():
+    """Ignore CAIRN_CE_BUDGET_MS on this thread. For evaluation, whose scores
+    must not depend on how busy the machine was."""
+    previous = getattr(_thread_state, "unlimited", False)
+    _thread_state.unlimited = True
+    try:
+        yield
+    finally:
+        _thread_state.unlimited = previous
+
+
+def _time_limit_s() -> float | None:
+    if getattr(_thread_state, "unlimited", False):
+        return None
+    try:
+        budget_ms = float(os.environ.get("CAIRN_CE_BUDGET_MS", "0"))
+    except ValueError:
+        return None
+    return budget_ms / 1000.0 if budget_ms > 0 else None
+
+
+def _run_session(session, feed: dict, deadline: float | None):
+    """Run the model. None when *deadline* (monotonic) passes first."""
+    global _paused_until
+    if deadline is None:
+        return session.run(None, feed)
+
+    if not _TURN.acquire(timeout=max(0.0, deadline - _time_module.monotonic())):
+        return None
+    try:
+        if _time_module.monotonic() < _paused_until:
+            return None  # the call ahead of us ran out
+        import onnxruntime as ort
+
+        options = ort.RunOptions()
+        stop = threading.Timer(
+            max(0.0, deadline - _time_module.monotonic()), setattr, (options, "terminate", True))
+        stop.daemon = True
+        stop.start()
+        try:
+            return session.run(None, feed, options)
+        except Exception:
+            if options.terminate:
+                _paused_until = _time_module.monotonic() + _PAUSE_S
+                logger.warning("Cross-encoder ran out of time; not reranking for %.0f s", _PAUSE_S)
+                return None
+            raise
+        finally:
+            stop.cancel()
+    finally:
+        _TURN.release()
+
+
 # --------------------------------------------------------------------------
 # Public API
 # --------------------------------------------------------------------------
@@ -155,7 +230,8 @@ def cross_encoder_score(
 
     Returns:
         List of float scores (one per passage), or None if the model is
-        unavailable (disabled via env var or failed to load).
+        unavailable (disabled via env var or failed to load) or
+        CAIRN_CE_BUDGET_MS ran out.
         Returns [] for empty passages list.
     """
     if not passages:
@@ -165,7 +241,12 @@ def cross_encoder_score(
         logger.debug("Cross-encoder disabled (CAIRN_CROSS_ENCODER=0)")
         return None
 
-    model = _get_reranker_model()
+    limit = _time_limit_s()
+    deadline = None if limit is None else _time_module.monotonic() + limit
+    if deadline is not None and _time_module.monotonic() < _paused_until:
+        return None
+
+    model = _get_reranker_model(limit)
     if model is None:
         return None
 
@@ -197,7 +278,9 @@ def cross_encoder_score(
             )
             feed["token_type_ids"] = token_type_ids
 
-        outputs = session.run(None, feed)
+        outputs = _run_session(session, feed, deadline)
+        if outputs is None:
+            return None
 
         # Cross-encoder output is logits — shape (batch_size, 1) or (batch_size,)
         logits = outputs[0]
@@ -227,9 +310,10 @@ def preload_reranker_model() -> bool:
 
 def reset_reranker_state():
     """Reset all module state for testing."""
-    global _RERANKER_MODEL, _FIRST_FAILURE_TIME
+    global _RERANKER_MODEL, _FIRST_FAILURE_TIME, _paused_until
     _RERANKER_MODEL = None
     _FIRST_FAILURE_TIME = 0.0
+    _paused_until = 0.0
     if hasattr(_get_reranker_model, "_attempt_count"):
         _get_reranker_model._attempt_count = 0
 
@@ -336,8 +420,25 @@ def _get_model_dir() -> str | None:
     return None
 
 
-def _get_reranker_model():
-    """Lazy-load the cross-encoder model with circuit breaker.
+def _get_reranker_model(timeout: float | None = None):
+    """The cross-encoder model as a (tokenizer, session) tuple, loaded on first use.
+
+    Concurrent first callers wait for one load, for at most *timeout* seconds.
+    None when it is unavailable or still loading by then.
+    """
+    if _RERANKER_MODEL is not None:
+        return _RERANKER_MODEL
+    if not _LOAD_LOCK.acquire(timeout=-1 if timeout is None else timeout):
+        return None
+    try:
+        return _load_reranker_model()
+    finally:
+        _LOAD_LOCK.release()
+
+
+def _load_reranker_model():
+    """Load the cross-encoder model with circuit breaker. Call through
+    :func:`_get_reranker_model`.
 
     Returns (tokenizer, session) tuple or None if unavailable.
     """
@@ -440,6 +541,8 @@ def _get_reranker_model():
         sess_opts.log_severity_level = 4
         sess_opts.log_verbosity_level = 0
         sess_opts.enable_cpu_mem_arena = False  # Save RAM
+        # No busy-waiting: under load it doubled the time of a rerank (see embedding.py)
+        sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
 
         # CPU-only: CoreML leaks memory on long-running processes
         providers = ["CPUExecutionProvider"]

@@ -50,7 +50,7 @@ After fusion:
 - **Type, feedback and age weighting**: the fused list is reweighted by memory type, feedback, and age.
 - **Contextual boosting**: memories that match the query's tags, project, or the file being edited rank higher.
 - **Filtering**: expired, superseded and out-of-scope memories are dropped, and results below the score floor are discarded.
-- **Reranking**: a local cross-encoder (`ms-marco-MiniLM-L-6-v2`) reranks the top 20. It only takes the top slot when its score is confident.
+- **Reranking**: a local cross-encoder (`ms-marco-MiniLM-L-6-v2`) reranks the top 20. It only takes the top slot when its score is confident. The HTTP daemon stops a rerank after `CAIRN_CE_BUDGET_MS` (1.5 s) and answers in the order before reranking. It then leaves reranking out for 30 seconds, because on an overloaded machine the next one would run out of time too.
 
 If nothing clears the score floor, the query returns nothing. [rrf-scoring-analysis.md](rrf-scoring-analysis.md) walks the scoring code in detail as of its date.
 
@@ -88,7 +88,7 @@ Strength decays exponentially with a per-type half-life, and access slows decay.
 
 ### Compaction
 
-`cairn_maintain` with `action=compact` clusters related memories, creates summary nodes, and marks the originals as superseded. It reduces noise while preserving knowledge.
+`cairn_maintain` with `action=compact` clusters related memories, creates summary nodes, and marks the originals as superseded. It reduces noise while preserving knowledge. A cluster never spans projects or entities, and the summary node keeps the scope of the memories it replaces.
 
 ---
 

@@ -1573,13 +1573,10 @@ class QueryMixin:
                 while len(self._query_cache) > _QUERY_CACHE_MAX:
                     self._query_cache.popitem(last=False)
         if session_id and deduped:
-            self._session_cache[session_id] = deduped
-            if len(self._session_cache) > _SESSION_CACHE_MAX:
-                try:
-                    oldest = next(iter(self._session_cache))
-                    del self._session_cache[oldest]
-                except StopIteration:
-                    pass
+            with self._cache_lock:
+                self._session_cache[session_id] = deduped
+                if len(self._session_cache) > _SESSION_CACHE_MAX:
+                    del self._session_cache[next(iter(self._session_cache))]
 
         # --- A/B feedback tracking: record retrieval context for returned results ---
         # (skipped for ambient callers: a candidate the caller may never show
