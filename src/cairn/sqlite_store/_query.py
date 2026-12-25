@@ -287,7 +287,8 @@ class QueryMixin:
                 if _cache_key is not None:
                     confidence = sum(r.relevance for r in final[:3]) / min(len(final), 3) if final else 0.0
                     with self._cache_lock:
-                        self._query_cache[_cache_key] = (now_mono, final, confidence)
+                        if self._cache_generation == _cache_generation:
+                            self._query_cache[_cache_key] = (now_mono, final, confidence)
                         while len(self._query_cache) > _QUERY_CACHE_MAX:
                             self._query_cache.popitem(last=False)
                 self._record_timing("read", (_time.monotonic() - _t0_agency) * 1000)

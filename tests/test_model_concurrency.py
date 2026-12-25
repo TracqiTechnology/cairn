@@ -196,13 +196,30 @@ def test_a_rerank_that_started_late_does_not_pause_the_others(model, monkeypatch
     first.start()
     assert first_inside.wait(WAIT_S)
     second.start()
-    time.sleep(0.3)
+    time.sleep(0.7)
     release.set()
     first.join(WAIT_S)
     second.join(WAIT_S)
 
     model(lambda feed, options: _scores(feed))
     assert reranker.cross_encoder_score("q", ["a"]) == [0.0]
+
+
+def test_slow_preparation_does_not_keep_reranking_from_pausing(model, monkeypatch):
+    """A busy machine is slow before the model runs, too."""
+    monkeypatch.setenv("CAIRN_CE_BUDGET_MS", "1000")
+    model(_stuck_until_told_to_stop)
+    get_model = reranker._get_reranker_model
+
+    def slowly(timeout):
+        time.sleep(0.3)
+        return get_model(timeout)
+
+    monkeypatch.setattr(reranker, "_get_reranker_model", slowly)
+    assert reranker.cross_encoder_score("q", ["a"]) is None
+
+    model(lambda feed, options: _scores(feed))
+    assert reranker.cross_encoder_score("q", ["a"]) is None
 
 
 def test_a_caller_with_less_time_does_not_pause_the_others(model, monkeypatch):

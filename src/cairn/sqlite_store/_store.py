@@ -1,5 +1,6 @@
 """CRUD operations mixin for SQLiteStore."""
 
+import functools
 import hashlib
 import logging
 import os
@@ -15,6 +16,21 @@ from cairn.project_scope import resolve_project, same_project
 from ._types import MemoryResult, _serialize_f32, _canonicalize
 
 logger = logging.getLogger("cairn.sqlite_store")
+
+
+def _clears_query_cache(write):
+    """Clear the query cache after *write* has committed.
+
+    Not before: a query running beside the write would cache the old rows again.
+    """
+    @functools.wraps(write)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return write(self, *args, **kwargs)
+        finally:
+            self._invalidate_query_cache()
+    return wrapper
+
 
 # Knowledge types where a near-duplicate NEW memory is a refinement of the old
 # one: embedding dedup keeps the new copy and supersedes the old (see store()).
@@ -127,6 +143,7 @@ def _canonical_project(meta: Dict[str, Any]) -> None:
 class StoreMixin:
     """CRUD operations for SQLiteStore — store, get, update, delete, batch."""
 
+    @_clears_query_cache
     def store(
         self,
         content: str,
@@ -258,7 +275,6 @@ class StoreMixin:
                         "Consider running cairn_consolidate or cairn_compact to free space."
                     )
                     logger.warning(self._capacity_warning)
-            self._invalidate_query_cache(new_content=content)
             # Canonical dedup (#6): catch reformatted duplicates
             canonical_existing = self._exec(
                 """SELECT node_id, id FROM memories WHERE canonical_hash = ?
@@ -531,9 +547,9 @@ class StoreMixin:
             return self.get_node(rows[0][0], track_access=track_access), []
         return None, [r[0] for r in rows[:10]]
 
+    @_clears_query_cache
     def delete_node(self, node_id: str) -> bool:
         """Delete a node and its edges."""
-        self._invalidate_query_cache()
         with self._lock:
             # Get rowid + content + event_type for audit log before deletion
             row = self._exec(
@@ -596,6 +612,7 @@ class StoreMixin:
         ).fetchall()
         return {r[0]: r[1] for r in rows if r[0]}
 
+    @_clears_query_cache
     def update_node(
         self,
         node_id: str,
@@ -604,7 +621,6 @@ class StoreMixin:
         access_count: Optional[int] = None,
     ) -> bool:
         """Update fields on an existing node."""
-        self._invalidate_query_cache()
         sets = []
         params = []
         new_embedding = None
@@ -761,6 +777,7 @@ class StoreMixin:
             self.stats["explicit_supersessions"] = self.stats.get("explicit_supersessions", 0) + count
         return count
 
+    @_clears_query_cache
     def mark_superseded(self, node_id: str, superseded_by: str) -> bool:
         """Mark a memory as superseded by a newer memory.
 
@@ -769,7 +786,6 @@ class StoreMixin:
 
         Returns True if the node was found and updated.
         """
-        self._invalidate_query_cache()
         with self._lock:
             row = self._conn.execute(
                 "SELECT metadata, content, event_type FROM memories WHERE node_id = ?",

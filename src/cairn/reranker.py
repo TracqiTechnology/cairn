@@ -207,9 +207,9 @@ def _run_session(session, feed: dict, deadline: float | None):
         except Exception:
             if not options.terminate:
                 raise
-            # Only a run that had the whole limit shows the machine is too busy.
-            # One that waited for its turn, or whose caller had less time, does not.
-            if deadline - started >= 0.9 * (_default_limit_s() or 0):
+            # A run that had most of the limit shows the machine is too busy. One
+            # that waited for its turn, or whose caller had less time, does not.
+            if deadline - started >= 0.5 * (_default_limit_s() or 0):
                 _paused_until = _time_module.monotonic() + _PAUSE_S
                 logger.warning("Cross-encoder ran out of time; not reranking for %.0f s", _PAUSE_S)
             return None
