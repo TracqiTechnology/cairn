@@ -162,17 +162,19 @@ def test_backup_prunes_to_four(sched, tmp_cairn_dir, monkeypatch):
     assert remaining[-1].startswith("cairn-2026")  # newest kept
 
 
-def test_compact_iterates_all_seven_types(sched, monkeypatch):
+def test_compact_leaves_decisions_and_lessons_alone(sched, monkeypatch):
+    """The merge picks sentences by rule and cuts the result at 1,000
+    characters, which loses parts of a ruling or its reason."""
     import cairn.bridge as bridge
     calls = []
     monkeypatch.setattr(bridge, "compact",
                         lambda **kw: calls.append(kw))
     sched._job_compact()
-    assert len(calls) == 7
+    assert len(calls) == 5
     assert all(c["similarity_threshold"] == 0.50 and c["min_cluster_size"] == 2 for c in calls)
     assert {c["event_type"] for c in calls} == {
-        "advisor_insight", "lesson_learned", "decision", "observation",
-        "session_summary", "handoff", "task_completion",
+        "advisor_insight", "observation", "session_summary", "handoff",
+        "task_completion",
     }
 
 

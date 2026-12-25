@@ -229,3 +229,41 @@ class TestArchivedExcludedEverywhere:
         nid = self._archive_one(store)
         assert nid not in {r.id for r in store.get_by_type("task_completion")}
         assert nid not in {r.id for r in store.get_recent(limit=50)}
+        assert nid not in {r.id for day in store.get_timeline(days=1).values() for r in day}
+
+    def test_similar_memories_exclude_archived(self, store):
+        from cairn.embedding import generate_embedding
+        nid = self._archive_one(store)
+        near = generate_embedding("Archived phrase-needle content about sync cursor recovery")
+        assert nid not in {r.id for r in store.find_similar(near)}
+
+    @pytest.mark.parametrize("vectors", [True, False])
+    def test_search_within_a_type_excludes_archived(self, store, vectors, monkeypatch):
+        nid = self._archive_one(store)
+        monkeypatch.setattr(type(store), "_vector_search_enabled", property(lambda self: vectors))
+        found = store.query_by_type("phrase-needle content about sync cursor recovery", "task_completion")
+        assert nid not in {r.id for r in found}
+
+    def test_context_items_exclude_archived(self, store):
+        from cairn.server.context_handlers import _query_by_event_type
+        nid = self._archive_one(store)
+        found = _query_by_event_type(store, "task_completion", None, 10, None, "recent")
+        assert nid not in {r["id"] for r in found}
+
+    def test_a_session_start_excludes_archived(self, store, monkeypatch):
+        """And hidden rows take none of the places a type has."""
+        import cairn.bridge as bridge
+        kept = store.store(content="Kept: the cursor resets when the account changes, because ids are per account.",
+                           metadata={"event_type": "decision", "project": "p"}, skip_inference=True)
+        hidden = [store.store(content=f"Archived note number {n} about cursor recovery work",
+                              metadata={"event_type": "decision", "project": "p"}, skip_inference=True)
+                  for n in range(9)]
+        store._conn.executemany("UPDATE memories SET status = 'archived' WHERE node_id = ?", [(h,) for h in hidden])
+        store._conn.commit()
+        monkeypatch.setattr(store, "get_recent", lambda **kw: [])  # leaves the query by type
+        monkeypatch.setattr(bridge, "_get_store", lambda: store)
+        bridge._welcome_cache.clear()
+        shown = json.dumps(bridge.welcome(), default=str)
+        bridge._welcome_cache.clear()
+        assert kept in shown or "Kept: the cursor" in shown
+        assert "Archived note number" not in shown

@@ -11,14 +11,18 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
 13,400 logged queries).
 
 ### Added
-- **`cairn dream`, a trial of an LLM review of the knowledge memories.** It
-  reads decisions, lessons and rulings in groups of near neighbours and lists
-  which ones it would archive (records of how something was built), shorten to
-  the reasons and lessons they hold, or replace by a newer one. It opens the store read-only and
-  changes nothing. Rulings are never archived or reworded, an answer that does
+- **`cairn dream`, an LLM review of the knowledge memories.** It reads
+  decisions, lessons and rulings in groups of near neighbours and lists which
+  ones it would archive (records of how something was built), shorten to the
+  reasons and lessons they hold, or replace by a newer one. A review opens the
+  store read-only. Rulings are never archived or reworded, an answer that does
   not cover a group is dropped, and a lesson may not add a number or name its
   memory does not have. `dream.model` and `dream.reasoning_effort` in
   config.json pick the reviewer.
+- **Archiving with undo.** `cairn dream --archive A.json B.json --apply`
+  archives what two reviews both call a record, unless the memory changed
+  since, is a ruling, or is named with `--keep`. `cairn dream --undo RUN` makes
+  a run's memories active again. Nothing is deleted.
 - **What to store: why, not how.** The server instructions, `cairn_store` and
   the CLAUDE.md block ask for why something was done, why it was done that way
   and the lessons learned. The repo, git history and PRs carry how.
@@ -97,6 +101,9 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   loaded eagerly.
 
 ### Changed
+- **The scheduled merge leaves decisions and lessons alone.** It picks
+  sentences by rule and cuts the result at 1,000 characters, which loses parts
+  of a ruling or its reason.
 - The instructions block and the MCP server instructions no longer tell
   agents to call `cairn_welcome` and `cairn_protocol` at every session start.
   They say when to query, what to store, and how to write a summary. The
@@ -112,6 +119,12 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   and PRs can't tell a later agent.
 
 ### Fixed
+- **Archived memories stayed visible in five places.** The session welcome,
+  the timeline, context items by type, `query_by_type` and `find_similar`
+  checked only for superseded rows, or for none.
+- **Background jobs overwrote metadata that changed meanwhile.** Enrichment and
+  the hash re-embed read a row, called a model, then wrote the whole metadata
+  back. They now set or clear only their own key.
 - **The HTTP daemon reranks again.** It had switched the cross-encoder off at
   startup because an earlier model needed 2 GB. With the current one, the 122
   frozen probes score MRR 0.87 with reranking and 0.67 without. A rerank

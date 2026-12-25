@@ -88,7 +88,21 @@ Strength decays exponentially with a per-type half-life, and access slows decay.
 
 ### Compaction
 
-`cairn_maintain` with `action=compact` clusters related memories, creates summary nodes, and marks the originals as superseded. It reduces noise while preserving knowledge. A cluster never spans projects or entities, and the summary node keeps the scope of the memories it replaces.
+`cairn_maintain` with `action=compact` clusters related memories, creates summary nodes, and marks the originals as superseded. It reduces noise while preserving knowledge. A cluster never spans projects or entities, and the summary node keeps the scope of the memories it replaces. The scheduled job leaves decisions and lessons alone: the merge picks sentences by rule and cuts the result at 1,000 characters, which loses parts of a ruling or its reason.
+
+### Review
+
+`cairn dream` has the configured LLM read decisions, lessons and rulings in groups of near neighbours and give each a verdict. Memory holds why, git holds how, so what only tells how is a record that can go. A review changes nothing. To archive, run it twice and compare:
+
+```
+cairn dream --out 1.json
+cairn dream --out 2.json
+cairn dream --archive 1.json 2.json            # lists what both call a record
+cairn dream --archive 1.json 2.json --apply    # archives it, names the run
+cairn dream --undo dream-20261225T170000-1a2b  # makes that run's memories active again
+```
+
+An archived memory leaves every search and surfacing path; a running daemon may answer a repeated query from its cache for up to five minutes. It stays in the store with its embedding and edges, and `cairn_query` with its id still returns it. The run is noted in the memory's metadata, so undo does not depend on `forgetting_log`, which is pruned after 90 days. A ruling is never archived, and neither is a memory that changed after the reviews.
 
 ---
 

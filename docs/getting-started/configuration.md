@@ -127,7 +127,7 @@ Cairn runs background maintenance tasks on a schedule, tracked by marker files i
 | Task | Cadence | Marker file | What it does |
 |------|---------|-------------|--------------|
 | Consolidate | 3 days | `last-consolidate` | Prunes stale low-value memories, caps session summaries |
-| Compact | 3 days | `last-compact` | Merges similar memories into consolidated nodes |
+| Compact | 3 days | `last-compact` | Merges similar memories into consolidated nodes; decisions and lessons are left alone |
 | Backup | 7 days | `last-backup` | Exports full database to `~/.cairn/backups/` |
 | Doctor | 7 days | `last-doctor` | Runs health checks, logs warnings |
 

@@ -1,4 +1,4 @@
-"""Offline review of the knowledge memories by the configured LLM (trial mode).
+"""Offline review of the knowledge memories by the configured LLM.
 
 Problem: decisions and lessons are never pruned. ``rollup`` condenses only
 task_completion and session_summary rows, so a record of shipped work that was
@@ -12,7 +12,9 @@ nearest neighbours, and the LLM gives every memory of a group one verdict:
 * ``mixed``    — a record with a lasting lesson in it: keep the lesson.
 * ``outdated`` — a newer memory of the group replaces it entirely.
 
-This module only reports. It opens the store read-only and changes nothing.
+``trial`` only reports: it opens the store read-only. ``archive`` hides what
+two such reviews both call a record, and ``undo`` takes a run back. Nothing is
+deleted, and the other verdicts are not acted on yet.
 
 The answer is checked, never trusted:
 
@@ -38,6 +40,7 @@ from datetime import datetime, timezone
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from uuid import uuid4
 
 import numpy as np
 
@@ -387,6 +390,7 @@ def trial(db_path: str, project: Optional[str] = None, only: Iterable[str] = (),
                 status = "no_llm"
                 break
     return {
+        "at": datetime.now(timezone.utc).isoformat(),
         "status": status,
         "groups": len(groups),
         "reviewed": outcome["ok"],
@@ -395,3 +399,122 @@ def trial(db_path: str, project: Optional[str] = None, only: Iterable[str] = (),
         "counts": {v: sum(e["verdict"] == v for e in verdicts) for v in VERDICTS},
         "verdicts": verdicts,
     }
+
+
+# ---------------------------------------------------------------------------
+# Archiving and undoing
+# ---------------------------------------------------------------------------
+
+_ACTIVE = "(status IS NULL OR status = 'active')"
+# The run is noted on the memory itself: forgetting_log is pruned after 90 days.
+_RUN = "CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.archived_by') END"
+
+
+def _check_reports(reports: Sequence[Any]) -> None:
+    for report in reports:
+        entries = report.get("verdicts") if isinstance(report, dict) and report.get("at") else None
+        if not isinstance(entries, list) or not all(
+                isinstance(e, dict) and {"id", "type", "verdict", "text"} <= e.keys() for e in entries):
+            raise ValueError("not a report of `cairn dream --out`")
+    if len({r["at"] for r in reports}) < 2:
+        raise ValueError("two separate reviews are needed: one alone is wrong too often")
+
+
+def plan_archive(db_path: str, reports: Sequence[Dict[str, Any]], keep: Iterable[str] = ()) -> Dict[str, Any]:
+    """The memories every one of *reports* calls a record. Reads only.
+
+    ``left`` counts, per reason, those that a report calls a record and that
+    stay all the same. Raises ValueError when the reports cannot be used.
+    """
+    _check_reports(reports)
+    said = [{e["id"]: e for e in r["verdicts"]} for r in reports]
+    kept = set(keep)
+    unknown = sorted(kept.difference(*said))
+    if unknown:
+        raise ValueError(f"no report names {', '.join(unknown)}")
+    conn = open_read_only(db_path)
+    try:
+        current = {m.node_id: m for m in load_memories(conn)}
+    finally:
+        conn.close()
+
+    people = ruling_people(dream_config())
+    records = dict.fromkeys(i for entries in said for i, e in entries.items() if e["verdict"] == "record")
+    chosen: List[Dict[str, Any]] = []
+    left: Counter = Counter()
+    for node_id in records:
+        entries = [s[node_id] for s in said if node_id in s]
+        memory = current.get(node_id)
+        if len(entries) < len(said) or any(e["verdict"] != "record" for e in entries):
+            left["only one review calls it a record"] += 1
+        elif node_id in kept:
+            left["named with --keep"] += 1
+        elif memory is None or any((e["text"], e["type"]) != (memory.content, memory.event_type) for e in entries):
+            left["changed since the review"] += 1
+        elif is_ruling(memory, people):
+            left["a ruling"] += 1
+        else:
+            chosen.append({"id": node_id, "type": memory.event_type, "project": memory.project,
+                           "date": memory.created_at[:10], "text": memory.content})
+    return {"archive": chosen, "left": dict(left)}
+
+
+def archive(db: Any, entries: Sequence[Dict[str, Any]]) -> Tuple[str, int]:
+    """Archive the planned *entries*, all or none. Returns the run's name, for
+    ``undo``, and how many were archived: a memory whose text, type or status
+    is no longer the planned one is left alone."""
+    now = datetime.now(timezone.utc)
+    run = f"dream-{now:%Y%m%dT%H%M%S}-{uuid4().hex[:4]}"
+    count = 0
+    with db._lock:
+        try:
+            for e in entries:
+                if db._exec(
+                    "UPDATE memories SET status = 'archived', metadata = json_set(COALESCE(metadata, '{}'), "
+                    "'$.archived', 1, '$.archived_by', ?, '$.archived_at', ?) "
+                    f"WHERE node_id = ? AND content = ? AND event_type = ? AND {_ACTIVE}",
+                    (run, now.isoformat(), e["id"], e["text"], e["type"]),
+                ).rowcount:
+                    db._log_forgetting(e["id"], e["text"], e["type"], run)
+                    count += 1
+            db._commit()
+        except BaseException:
+            db._conn.rollback()
+            raise
+    db._invalidate_query_cache()
+    return run, count
+
+
+def undo(db: Any, run: str, only: Iterable[str] = ()) -> int:
+    """Make the memories *run* archived active again, or just those in *only*.
+    Returns how many came back."""
+    wanted = set(only)
+    count = 0
+    with db._lock:
+        try:
+            for node_id, content, event_type in db._exec(
+                f"SELECT node_id, content, event_type FROM memories WHERE status = 'archived' AND {_RUN} = ?", (run,)
+            ).fetchall():
+                if wanted and node_id not in wanted:
+                    continue
+                db._exec("UPDATE memories SET status = 'active', metadata = json_remove(metadata, "
+                         "'$.archived', '$.archived_by', '$.archived_at') WHERE node_id = ?", (node_id,))
+                db._log_forgetting(node_id, content, event_type, f"{run}-undone")
+                count += 1
+            db._commit()
+        except BaseException:
+            db._conn.rollback()
+            raise
+    db._invalidate_query_cache()
+    return count
+
+
+def archive_runs(db_path: str) -> Dict[str, int]:
+    """The runs that can be undone, oldest first, with how many memories each still hides."""
+    conn = open_read_only(db_path)
+    try:
+        return dict(conn.execute(
+            f"SELECT {_RUN} AS run, COUNT(*) FROM memories WHERE status = 'archived' AND run LIKE 'dream-%' "
+            "GROUP BY run ORDER BY run"))
+    finally:
+        conn.close()

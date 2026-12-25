@@ -346,6 +346,176 @@ def test_times_in_different_formats_compare_as_times():
     assert D._utc("2026-12-24T20:00:00Z") < D._utc("2026-12-24T20:00:00.5+00:00")
 
 
+# -- archiving what two reviews call a record, and undoing it -------------------------
+
+def review(at, *entries):
+    """A report as ``cairn dream --out`` writes it: (id, verdict, text) per memory."""
+    return {"at": at, "verdicts": [{"id": i, "type": "decision", "verdict": v, "text": t} for i, v, t in entries]}
+
+
+def row(path, node_id):
+    with sqlite3.connect(path) as conn:
+        status, meta = conn.execute("SELECT status, metadata FROM memories WHERE node_id = ?", (node_id,)).fetchone()
+    return status, json.loads(meta)
+
+
+@pytest.fixture
+def two_reviews(seeded, says_record):
+    path, ids = seeded
+    return path, ids, [D.trial(path), D.trial(path)]
+
+
+def test_a_memory_two_reviews_call_a_record_is_archived_and_comes_back(two_reviews, store):
+    path, ids, reports = two_reviews
+    before = everything(path)
+    plan = D.plan_archive(path, reports)
+    assert everything(path) == before  # planning only reads
+    assert {e["id"] for e in plan["archive"]} == {ids["record"], ids["elsewhere"]}
+
+    run, archived = D.archive(store, plan["archive"])
+    assert archived == 2
+    status, meta = row(path, ids["record"])
+    assert (status, meta["archived"], meta["archived_by"]) == ("archived", 1, run)
+    assert row(path, ids["ruling"])[0] == "active"
+    logged = {r[1] for r in everything(path)["forgetting_log"]}
+    assert logged == {ids["record"], ids["elsewhere"]}
+
+    assert D.undo(store, run) == 2
+    after = everything(path)
+    assert after["memories"] == before["memories"]
+    assert after["memory_embeddings"] == before["memory_embeddings"] and after["edges"] == before["edges"]
+    assert D.undo(store, run) == 0
+
+
+def test_undo_takes_back_one_memory_or_one_run_only(two_reviews, store):
+    path, ids, reports = two_reviews
+    by_id = {e["id"]: e for e in D.plan_archive(path, reports)["archive"]}
+    first, _ = D.archive(store, [by_id[ids["record"]]])
+    second, _ = D.archive(store, [by_id[ids["elsewhere"]]])
+    assert first != second
+    assert D.undo(store, second, only=[ids["record"]]) == 0  # archived by the other run
+    assert D.undo(store, first) == 1
+    assert (row(path, ids["record"])[0], row(path, ids["elsewhere"])[0]) == ("active", "archived")
+    assert D.undo(store, second, only=[ids["elsewhere"]]) == 1
+
+
+def test_undo_does_not_depend_on_the_forgetting_log(two_reviews, store):
+    path, ids, reports = two_reviews
+    run, _ = D.archive(store, D.plan_archive(path, reports)["archive"])
+    store._conn.execute("DELETE FROM forgetting_log")  # pruned after 90 days
+    store._conn.commit()
+    assert D.archive_runs(path) == {run: 2}
+    assert D.undo(store, run) == 2
+    assert D.archive_runs(path) == {}
+
+
+def test_one_review_is_not_enough(seeded):
+    path, ids = seeded
+    plan = D.plan_archive(path, [review("1", (ids["record"], "record", RECORD)),
+                                 review("2", (ids["record"], "mixed", RECORD))])
+    assert plan["archive"] == []
+    assert plan["left"] == {"only one review calls it a record": 1}
+
+
+@pytest.mark.parametrize("reports", [
+    [], [review("1")], [review("1"), review("1")], [{"verdicts": []}, {"verdicts": []}], ["x", "y"],
+    [review("1"), {"at": "2", "verdicts": ["mem-1"]}], [review("1"), {"at": "2"}]])
+def test_the_same_review_twice_or_another_file_is_refused(seeded, reports):
+    with pytest.raises(ValueError):
+        D.plan_archive(seeded[0], reports)
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE memories SET content = content || ' Revert it if the queue stalls.' WHERE node_id = ?",
+    "UPDATE memories SET status = 'superseded' WHERE node_id = ?",
+    "UPDATE memories SET event_type = 'checkpoint' WHERE node_id = ?",
+    "UPDATE memories SET event_type = 'lesson_learned' WHERE node_id = ?",
+    "DELETE FROM memories WHERE node_id = ?"])
+@pytest.mark.parametrize("when", ["before the plan", "after the plan"])
+def test_a_memory_that_changed_since_the_review_is_left_alone(two_reviews, store, change, when):
+    path, ids, reports = two_reviews
+    plan = D.plan_archive(path, reports) if when == "after the plan" else None
+    store._conn.execute(change, (ids["record"],))
+    store._conn.commit()
+    before = [r for r in everything(path)["memories"] if ids["record"] in r]
+    if plan is None:
+        plan = D.plan_archive(path, reports)
+        assert plan["left"] == {"changed since the review": 1}
+    assert D.archive(store, plan["archive"])[1] == 1  # the other one
+    assert [r for r in everything(path)["memories"] if ids["record"] in r] == before
+
+
+def test_a_ruling_is_not_archived_whatever_the_reports_say(seeded, store, tmp_cairn_dir):
+    path, ids = seeded
+    text = "Decisions (Sam, 2026-10-11): emissions is not our job."
+    sams = store.store(content=text, metadata={"event_type": "decision", "project": "mxt"}, skip_inference=True)
+    reports = [review(at, (ids["ruling"], "record", RULING), (sams, "record", text)) for at in "12"]
+    plan = D.plan_archive(path, reports)
+    assert ([e["id"] for e in plan["archive"]], plan["left"]) == ([sams], {"a ruling": 1})
+    # Named in config.json since the reviews: that counts now.
+    (tmp_cairn_dir / "config.json").write_text(json.dumps({"dream": {"people": ["Sam"]}}))
+    plan = D.plan_archive(path, reports)
+    assert (plan["archive"], plan["left"]) == ([], {"a ruling": 2})
+
+
+def test_a_memory_can_be_kept_by_name(two_reviews):
+    path, ids, reports = two_reviews
+    plan = D.plan_archive(path, reports, keep=[ids["record"]])
+    assert ([e["id"] for e in plan["archive"]], plan["left"]) == ([ids["elsewhere"]], {"named with --keep": 1})
+    with pytest.raises(ValueError, match="mem-typo"):  # else the memory meant is archived
+        D.plan_archive(path, reports, keep=["mem-typo"])
+
+
+def test_an_archive_that_fails_changes_nothing(two_reviews, store, monkeypatch):
+    path, ids, reports = two_reviews
+    plan = D.plan_archive(path, reports)
+    before = everything(path)
+    logged = []
+
+    def fail_on_the_second(*args, **kw):
+        logged.append(args)
+        if len(logged) == 2:
+            raise RuntimeError("disk full")
+
+    monkeypatch.setattr(store, "_log_forgetting", fail_on_the_second)
+    with pytest.raises(RuntimeError):
+        D.archive(store, plan["archive"])
+    assert everything(path) == before
+
+
+def test_undo_finds_a_memory_that_a_job_rewrote_meanwhile(store, monkeypatch):
+    """The enrich job reads a row, asks the LLM, then writes: an archive may fall between."""
+    from cairn import enrichment
+    text = RECORD + " Rollout went to the web app first, then to iOS and Android a day later."
+    node = store.store(content=text, metadata={"event_type": "decision", "project": "p"}, skip_inference=True)
+    path = store._conn.execute("PRAGMA database_list").fetchone()[2]
+    runs = []
+
+    def archived_meanwhile(prompt, *args, **kw):
+        plan = D.plan_archive(path, [review(at, (node, "record", text)) for at in "12"])
+        runs.append(D.archive(store, plan["archive"]))
+        return '["where did notifications ship first"]'
+
+    monkeypatch.setattr(enrichment, "llm_complete", archived_meanwhile)
+    assert enrichment.enrich_pending(store, min_age_hours=0)["updated"] == 1
+    (run, count), = runs
+    assert count == 1
+    status, meta = row(path, node)
+    assert (status, meta["archived_by"], meta["doc2query"]["queries"]) == (
+        "archived", run, ["where did notifications ship first"])
+    assert D.undo(store, run) == 1
+
+
+def test_an_archived_memory_leaves_the_query_cache(two_reviews, store):
+    path, ids, reports = two_reviews
+    found = lambda: {r.id for r in store.query("notifications endpoint actionTaken", limit=5)}
+    assert ids["record"] in found()
+    run, _ = D.archive(store, D.plan_archive(path, reports)["archive"])
+    assert ids["record"] not in found()
+    D.undo(store, run)
+    assert ids["record"] in found()
+
+
 # -- the command ----------------------------------------------------------------------
 
 def run_cli(monkeypatch, tmp_path, store_path, *args):
@@ -383,3 +553,79 @@ def test_the_command_says_when_there_is_no_store(monkeypatch, capsys, tmp_path):
         cli.main()
     assert stop.value.code == 1
     assert "No memory store" in capsys.readouterr().out
+
+
+@pytest.fixture
+def command(seeded, says_record, monkeypatch, capsys, tmp_cairn_dir):
+    """Run ``cairn dream`` against the store $CAIRN_HOME names, as a user does."""
+    from cairn import bridge, cli
+    from cairn.evaluation.retrieval_eval import snapshot_db
+    path, ids = seeded
+    snapshot_db(path, dest_dir=str(tmp_cairn_dir))
+    monkeypatch.setattr(cli, "CAIRN_DIR", tmp_cairn_dir)
+    bridge.reset_memory()
+
+    def run(*args):
+        monkeypatch.setattr(sys, "argv", ["cairn", "dream", *map(str, args)])
+        cli.main()
+        return capsys.readouterr().out
+
+    yield run, str(tmp_cairn_dir / "cairn.db"), ids
+    bridge.reset_memory()
+
+
+def test_the_command_archives_only_with_apply_and_undoes_it(command, tmp_path):
+    run, path, ids = command
+    first, second = tmp_path / "1.json", tmp_path / "2.json"
+    run("--out", first), run("--out", second)
+    before = everything(path)["memories"]
+
+    printed = run("--archive", first, second)
+    assert ids["record"] in printed and "--apply" in printed
+    assert everything(path)["memories"] == before
+
+    printed = run("--archive", first, second, "--keep", ids["elsewhere"], "--apply")
+    assert "Archived 1 " in printed and "1 named with --keep" in printed
+    assert (row(path, ids["record"])[0], row(path, ids["elsewhere"])[0]) == ("archived", "active")
+
+    name, = D.archive_runs(path)
+    assert f"cairn dream --undo {name}" in printed
+    assert "Restored 1 " in run("--undo", name)
+    assert everything(path)["memories"] == before
+
+
+def test_the_command_names_the_runs_it_can_undo(command, tmp_path):
+    run, path, ids = command
+    first, second = tmp_path / "1.json", tmp_path / "2.json"
+    run("--out", first), run("--out", second)
+    run("--archive", first, second, "--apply")
+    name, = D.archive_runs(path)
+    with pytest.raises(SystemExit) as stop:
+        run("--undo", "dream-typo")
+    assert name in str(stop.value)
+
+
+@pytest.mark.parametrize("args", [
+    ["--only", "mem-1"], ["--project", "mxt"], ["--max-groups", "1"], ["--out", "x.json"]])
+def test_the_command_refuses_options_that_archiving_would_ignore(command, tmp_path, args):
+    run, path, ids = command
+    first, second = tmp_path / "1.json", tmp_path / "2.json"
+    run("--out", first), run("--out", second)
+    before = everything(path)
+    with pytest.raises(SystemExit) as stop:
+        run("--archive", first, second, "--apply", *args)
+    assert args[0] in str(stop.value)
+    assert everything(path) == before
+
+
+@pytest.mark.parametrize("content", ["not json", "[]", '{"verdicts": []}', None])
+def test_the_command_refuses_a_file_that_is_no_report(command, tmp_path, content):
+    run, path, _ = command
+    bad = tmp_path / "bad.json"
+    if content is not None:
+        bad.write_text(content)
+    before = everything(path)
+    with pytest.raises(SystemExit) as stop:
+        run("--archive", bad, bad, "--apply")
+    assert stop.value.code not in (0, None)
+    assert everything(path) == before

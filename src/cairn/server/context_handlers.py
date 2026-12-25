@@ -113,11 +113,13 @@ def _query_by_event_type(
     since_iso: Optional[str],
     order_by: str,
 ) -> List[Dict[str, Any]]:
-    """Raw SQL filter against memories table. Skips superseded rows."""
+    """Raw SQL filter against memories table. Skips superseded and archived rows."""
+    from cairn.sqlite_store._search import _ACTIVE_STATUS_SQL
+
     order_clause = "access_count DESC, created_at DESC" if order_by == "access" else "created_at DESC"
     sql = (
         "SELECT node_id, content, metadata, created_at, access_count "
-        "FROM memories WHERE event_type = ? AND COALESCE(status, 'active') != 'superseded'"
+        f"FROM memories WHERE event_type = ? AND {_ACTIVE_STATUS_SQL}"
     )
     params: List[Any] = [event_type]
     if entity_id:

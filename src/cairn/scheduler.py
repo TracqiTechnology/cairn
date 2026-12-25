@@ -180,8 +180,11 @@ def _job_consolidate() -> None:
     consolidate(prune_days=7, max_summaries=30)
 
 
-_COMPACT_TYPES = ("advisor_insight", "lesson_learned", "decision",
-                  "observation", "session_summary", "handoff", "task_completion")
+# Not decisions and lessons: the merge picks sentences by rule and cuts the
+# result at 1,000 characters, which loses parts of a ruling or its reason.
+# ``cairn dream`` reviews those.
+_COMPACT_TYPES = ("advisor_insight", "observation", "session_summary",
+                  "handoff", "task_completion")
 
 
 def _job_compact() -> None:

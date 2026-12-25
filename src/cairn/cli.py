@@ -1284,15 +1284,67 @@ def cmd_rollup(args):
           f"{result['rows_rolled']} row(s); llm-skipped: {result['skipped_llm']}")
 
 
-def cmd_dream(args):
-    """Trial of the LLM review: what it would archive, shorten or replace. Changes nothing."""
-    from cairn.dream import VERDICTS, trial
+def _print_memory(entry):
     from cairn.memory_format import cap_summary
+    print(f"  {entry['id']}  {entry['date']}  {entry['project'] or '(no project)'}  {cap_summary(entry['text'], 110)}")
+
+
+def _dream_archive(args, store):
+    """Archive what two reviews call a record (dry run unless --apply)."""
+    from cairn.dream import archive, plan_archive
+
+    try:
+        reports = [json.loads(Path(p).read_text()) for p in args.archive]
+        plan = plan_archive(str(store), reports, keep=args.keep or ())
+    except (OSError, ValueError) as e:
+        sys.exit(f"Nothing was archived: {e}")
+    if not args.apply:
+        for entry in plan["archive"]:
+            _print_memory(entry)
+    left = ", ".join(f"{n} {reason}" for reason, n in plan["left"].items())
+    if left:
+        print(f"Left alone: {left}")
+    if not args.apply:
+        print(f"Would archive {len(plan['archive'])} memories. Dry run; pass --apply to change the store.")
+        return
+    if not plan["archive"]:
+        print("Nothing to archive.")
+        return
+    from cairn.bridge import _get_store
+    run, count = archive(_get_store(), plan["archive"])
+    print(f"Archived {count} memories. To undo: cairn dream --undo {run}")
+
+
+def _dream_undo(args, store):
+    """Make the memories of an archive run active again."""
+    from cairn.dream import archive_runs, undo
+
+    runs = archive_runs(str(store))
+    if args.undo not in runs:
+        known = ", ".join(f"{run} ({n})" for run, n in runs.items()) or "none"
+        sys.exit(f"No archive run {args.undo}. Runs that can be undone: {known}")
+    from cairn.bridge import _get_store
+    print(f"Restored {undo(_get_store(), args.undo, only=args.only or ())} of {runs[args.undo]} memories.")
+
+
+def cmd_dream(args):
+    """The LLM review of the knowledge memories: report, archive, undo."""
+    from cairn.dream import VERDICTS, trial
 
     store = CAIRN_DIR / "cairn.db"
     if not store.exists():
         print(f"No memory store at {store}")
         sys.exit(1)
+    if (args.apply or args.keep) and not args.archive:
+        sys.exit("--apply and --keep go with --archive")
+    for option, given in (("--project", args.project), ("--max-groups", args.max_groups), ("--out", args.out),
+                          ("--only", args.only if args.archive else None)):
+        if given is not None and (args.archive or args.undo):
+            sys.exit(f"{option} is for a review; it does not limit what is archived or restored")
+    if args.archive:
+        return _dream_archive(args, store)
+    if args.undo:
+        return _dream_undo(args, store)
     report = trial(str(store), project=args.project, only=args.only or (),
                    max_groups=args.max_groups)
     if report["status"] == "no_llm":
@@ -1304,7 +1356,7 @@ def cmd_dream(args):
         if entries:
             print(f"\n{verdict} ({len(entries)})")
         for e in entries:
-            print(f"  {e['id']}  {e['date']}  {e['project'] or '(no project)'}  {cap_summary(e['text'], 110)}")
+            _print_memory(e)
             if e.get("lesson"):
                 print(f"      keeps: {e['lesson']}")
             if e.get("by"):
@@ -1319,7 +1371,7 @@ def cmd_dream(args):
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=1))
         print(f"Report: {args.out}")
-    print("Trial only: the store was not changed.")
+    print("Review only: the store was not changed.")
 
 
 def cmd_link(args):
@@ -3345,14 +3397,20 @@ def main():
     rollup_parser.add_argument("--dry-run", action="store_true",
                                help="Print the synthesis without writing anything")
     dream_parser = subparsers.add_parser(
-        "dream", help="Trial of the LLM memory review: list what it would archive, shorten or replace (changes nothing)"
+        "dream", help="Review the knowledge memories with the LLM, archive what two reviews call a mere record, or undo that"
     )
     dream_parser.add_argument("--project", default=None, help="Review one project's memories (default: all)")
     dream_parser.add_argument("--only", nargs="+", metavar="ID",
-                              help="Review only the groups that hold these memory ids")
+                              help="Review only the groups that hold these memory ids; with --undo, restore only these")
     dream_parser.add_argument("--max-groups", type=int, default=None,
                               help="Stop after N groups, one LLM call each (default: all)")
     dream_parser.add_argument("--out", default=None, help="Also write the full report to this JSON file")
+    dream_change = dream_parser.add_mutually_exclusive_group()
+    dream_change.add_argument("--archive", nargs=2, metavar="REPORT",
+                              help="List the memories that both of these reports (--out) call a record")
+    dream_change.add_argument("--undo", metavar="RUN", help="Make the memories an --archive run hid active again")
+    dream_parser.add_argument("--apply", action="store_true", help="With --archive: archive them. Nothing is deleted")
+    dream_parser.add_argument("--keep", nargs="+", metavar="ID", help="With --archive: leave these memories alone")
     link_parser = subparsers.add_parser(
         "link", help="Discover and link related memories (vector-similarity edges)"
     )
