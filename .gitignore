@@ -50,3 +50,16 @@ CLAUDE.md
 # Installer packages
 *.pkg
 docs/submissions/
+
+# Agent scratch. Written per-change by tooling, never shared: two branches that each
+# record their own plan collide on a file that is neither one's actual change.
+# `**/` is load-bearing — a pattern containing a slash is anchored to the repo root,
+# so `tasks/todo.md` never matched the `.claude/tasks/` the files actually live in.
+plan.md
+**/plan.md
+**/tasks/todo.md
+**/tasks/TODO.md
+**/tasks/TECHNICAL_BREAKDOWN.md
+# Also at the repo root — scratch does not always live under tasks/.
+TODO.md
+todo.md
