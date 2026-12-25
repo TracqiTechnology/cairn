@@ -379,7 +379,7 @@ def _complete_anthropic(
 def _complete_openai(
     prompt: str, system: str, *, model: str, max_tokens: int,
     temperature: float, timeout: float, base_url: str | None = None,
-    api_key: str | None = None,
+    api_key: str | None = None, reasoning_effort: str = "",
 ) -> str:
     """Complete via OpenAI SDK (also used for openai_compat)."""
     import openai
@@ -407,6 +407,7 @@ def _complete_openai(
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
         ],
+        **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
     )
     try:
         _last_usage.update({
@@ -427,6 +428,8 @@ def llm_complete(
     temperature: float = 0.0,
     timeout: float = 5.0,
     model_tier: str = "fast",
+    model: str = "",
+    reasoning_effort: str = "",
 ) -> str:
     """Send a prompt to the configured LLM provider. Returns text response.
 
@@ -437,6 +440,9 @@ def llm_complete(
         temperature: Sampling temperature (0.0 = deterministic).
         timeout: Request timeout in seconds.
         model_tier: "fast" (cheap/quick) or "standard" (capable).
+        model: Use this model of the provider instead of the tier's.
+        reasoning_effort: Sent to OpenAI-compatible providers when set. Leave it
+            empty for a model that does not reason; such models refuse it.
 
     Returns:
         Response text, or empty string on any failure.
@@ -451,7 +457,7 @@ def llm_complete(
     # Model: registry default for the tier, overridable per tier via env for
     # ANY provider. Resolved at call time (no stale import-snapshot).
     override_env = "CAIRN_LLM_MODEL_STANDARD" if model_tier == "standard" else "CAIRN_LLM_MODEL_FAST"
-    model = os.environ.get(override_env) or spec.get(model_tier) or spec.get("fast", "")
+    model = model or os.environ.get(override_env) or spec.get(model_tier) or spec.get("fast", "")
 
     def _do_complete() -> str:
         if spec["sdk"] == "anthropic":
@@ -466,6 +472,7 @@ def llm_complete(
             prompt, system, model=model, max_tokens=max_tokens,
             temperature=temperature, timeout=timeout,
             base_url=base_url or None, api_key=_get_api_key(provider),
+            reasoning_effort=reasoning_effort,
         )
 
     # Keyless install: the documented way to run without LLM features. Not a fault.

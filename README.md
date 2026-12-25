@@ -256,11 +256,12 @@ Installed by `cairn setup` for Claude Code:
 | `store.require` | Fields every `cairn_store` must carry. A missing field is an error the agent can correct, instead of a memory no scoped query will return. |
 | `capture.*` | `lessons_prompt` asks, once per session that edited at least `lessons_min_edits` files, for proposed edits to the repo's own docs. `session_digests` (off) stores LLM digests of whole sessions. |
 | `compile.*` | `repos` lists the checkouts whose `.claude/cairn-rules.md` the daily job regenerates; `exclude` holds memory ids to leave out; `max_chars` caps the file. |
+| `dream.*` | For `cairn dream`. `people` lists names and titles whose decisions are rulings, besides operator, owner and user; a ruling is never archived or reworded. `model` and `reasoning_effort` pick the reviewer (default: the provider's standard model). |
 | `surface.*` | Budgets for the ambient hook. `match_floor` is the minimum match (query cosine + 0.01 × cross-encoder logit) for prompt and failed-command surfacing; below it the hook injects nothing. When the best match reaches `full_text_match` (default 0.75) its full text, up to `full_text_chars` (2,500), is added once per session. `budget_ms` caps how long an edit waits; a slower result is delivered with the session's next call. |
 
 ## LLM provider (optional)
 
-Retrieval, embeddings, and reranking are local. A few background features call a text LLM when a key is configured: episodic rollup, write-time query enrichment, trajectory distillation, and LLM-judged probe sets. LLM query expansion is opt-in (`CAIRN_QUERY_EXPANSION=1`). Nothing in the default query path calls an LLM, and with no key these features do nothing.
+Retrieval, embeddings, and reranking are local. A few background features call a text LLM when a key is configured: episodic rollup, write-time query enrichment, trajectory distillation, LLM-judged probe sets, and the memory review you start with `cairn dream`. LLM query expansion is opt-in (`CAIRN_QUERY_EXPANSION=1`). Nothing in the default query path calls an LLM, and with no key these features do nothing.
 
 ```sh
 CAIRN_LLM_PROVIDER=gemini    GEMINI_API_KEY=...

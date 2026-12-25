@@ -1284,6 +1284,40 @@ def cmd_rollup(args):
           f"{result['rows_rolled']} row(s); llm-skipped: {result['skipped_llm']}")
 
 
+def cmd_dream(args):
+    """Trial of the LLM review: what it would archive, shorten or replace. Changes nothing."""
+    from cairn.dream import VERDICTS, trial
+    from cairn.memory_format import cap_summary
+
+    report = trial(str(CAIRN_DIR / "cairn.db"), project=args.project, only=args.only or (),
+                   max_groups=args.max_groups)
+    if report["status"] == "no_llm":
+        print("The LLM gave no answer. Set CAIRN_LLM_PROVIDER and its key; see `cairn doctor`.")
+        sys.exit(1)
+
+    for verdict in VERDICTS[1:]:
+        entries = [e for e in report["verdicts"] if e["verdict"] == verdict]
+        if entries:
+            print(f"\n{verdict} ({len(entries)})")
+        for e in entries:
+            print(f"  {e['id']}  {e['date']}  {e['project'] or '(no project)'}  {cap_summary(e['text'], 110)}")
+            if e.get("lesson"):
+                print(f"      keeps: {e['lesson']}")
+            if e.get("by"):
+                print(f"      replaced by: {e['by']}")
+
+    counts = report["counts"]
+    print(f"\nReviewed {report['reviewed']} of {report['groups']} group(s): "
+          + ", ".join(f"{counts[v]} {v}" for v in VERDICTS))
+    if report["unusable"] or report["no_answer"]:
+        print(f"Left alone: {report['unusable']} group(s) with an unusable answer, "
+              f"{report['no_answer']} with none")
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, indent=1))
+        print(f"Report: {args.out}")
+    print("Trial only: the store was not changed.")
+
+
 def cmd_link(args):
     """Discover and link related memories (vector-similarity edge builder)."""
     from cairn.bridge import discover_connections
@@ -3306,6 +3340,15 @@ def main():
                                help="Max project-month windows per run (default: 6)")
     rollup_parser.add_argument("--dry-run", action="store_true",
                                help="Print the synthesis without writing anything")
+    dream_parser = subparsers.add_parser(
+        "dream", help="Trial of the LLM memory review: list what it would archive, shorten or replace (changes nothing)"
+    )
+    dream_parser.add_argument("--project", default=None, help="Review one project's memories (default: all)")
+    dream_parser.add_argument("--only", nargs="+", metavar="ID",
+                              help="Review only the groups that hold these memory ids")
+    dream_parser.add_argument("--max-groups", type=int, default=None,
+                              help="Stop after N groups, one LLM call each (default: all)")
+    dream_parser.add_argument("--out", default=None, help="Also write the full report to this JSON file")
     link_parser = subparsers.add_parser(
         "link", help="Discover and link related memories (vector-similarity edges)"
     )
@@ -3472,6 +3515,7 @@ def main():
         "compile": cmd_compile,
         "consolidate": cmd_consolidate,
         "rollup": cmd_rollup,
+        "dream": cmd_dream,
         "link": cmd_link,
         "gc": cmd_gc,
         "backup": cmd_backup,

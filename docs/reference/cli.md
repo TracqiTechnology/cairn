@@ -2,7 +2,7 @@
 
 Every command is run as `cairn <command>`. The parser is in `src/cairn/cli.py`; this page is read from it, so `cairn <command> --help` shows the same arguments.
 
-34 commands:
+35 commands:
 
 | Command | Purpose |
 |---|---|
@@ -22,6 +22,7 @@ Every command is run as `cairn <command>`. The parser is in `src/cairn/cli.py`; 
 | [`compile`](#cairn-compile) | Write a project's durable memories to .claude/cairn-rules.md (dry run by default) |
 | [`consolidate`](#cairn-consolidate) | Deduplicate, prune, and optimize memory |
 | [`rollup`](#cairn-rollup) | Synthesize aging episodic memories into durable project_history (LLM) |
+| [`dream`](#cairn-dream) | Trial of the LLM memory review: list what it would archive, shorten or replace (changes nothing) |
 | [`link`](#cairn-link) | Discover and link related memories (vector-similarity edges) |
 | [`gc`](#cairn-gc) | Storage GC: re-embed hash-tainted rows, drain dead queues, VACUUM |
 | [`backup`](#cairn-backup) | Back up cairn.db to ~/.cairn/backups/ (keeps last 5) |
@@ -243,6 +244,21 @@ cairn rollup [-h] [--min-age-days MIN_AGE_DAYS] [--max-windows MAX_WINDOWS] [--d
 | `--min-age-days` `MIN_AGE_DAYS` | Only roll rows older than N days (default: 30) |
 | `--max-windows` `MAX_WINDOWS` | Max project-month windows per run (default: 6) |
 | `--dry-run` | Print the synthesis without writing anything |
+
+### `cairn dream`
+
+Trial of the LLM memory review: list what it would archive, shorten or replace (changes nothing)
+
+```
+cairn dream [-h] [--project PROJECT] [--only ID [ID ...]] [--max-groups MAX_GROUPS] [--out OUT]
+```
+
+| Argument | Description |
+|---|---|
+| `--project` `PROJECT` | Review one project's memories (default: all) |
+| `--only` `ID` | Review only the groups that hold these memory ids |
+| `--max-groups` `MAX_GROUPS` | Stop after N groups, one LLM call each (default: all) |
+| `--out` `OUT` | Also write the full report to this JSON file |
 
 ### `cairn link`
 
