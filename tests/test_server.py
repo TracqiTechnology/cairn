@@ -487,7 +487,7 @@ async def test_timeline_clamps_days():
 @pytest.mark.asyncio
 async def test_compact_clamps_min_cluster_size():
     """cairn_compact should clamp min_cluster_size to safe bounds."""
-    result = await HANDLERS["cairn_compact"]({"min_cluster_size": -1, "dry_run": True})
+    result = await HANDLERS["cairn_compact"]({"min_cluster_size": -1, "dry_run": True, "wait": True})
     assert not result.get("isError")
 
 
