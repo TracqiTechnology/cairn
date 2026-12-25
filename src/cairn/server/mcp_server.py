@@ -204,10 +204,9 @@ Cairn: memory shared by every agent session on this machine.
 - Before non-trivial work: cairn_query(query=...) for earlier \
 decisions and fixes. Results are one-line summaries; cairn_query(ids=[...]) \
 returns full text.
-- cairn_store(content, event_type, summary=...) why, not how. Git carries \
-how. Store why something was done, why it was done that way and what was \
-rejected, lessons learned on the way (symptom, cause, fix), cross-repo \
-contracts, user preferences. Not what shipped.
+- cairn_store(content, event_type, summary=...) why, not how (git has \
+that): why it was done, why that way, lessons learned (symptom, cause, \
+fix), cross-repo contracts, user preferences. Not what shipped.
 - Other tools: cairn_tools(); run one with cairn_call(tool=..., args={...}).\
 """
 
