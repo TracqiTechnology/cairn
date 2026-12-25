@@ -119,6 +119,10 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   and PRs can't tell a later agent.
 
 ### Fixed
+- **The launchd daemon no longer has its disk reads throttled.** Its job named
+  no `ProcessType`, so macOS limited its I/O, and on a busy disk loading a
+  model stalled every session for a minute or more. Run `cairn serve install`
+  again, or set `ProcessType` to `Interactive` in the plist, to pick this up.
 - **Archived memories stayed visible in five places.** The session welcome,
   the timeline, context items by type, `query_by_type` and `find_similar`
   checked only for superseded rows, or for none.

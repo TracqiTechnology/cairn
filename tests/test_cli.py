@@ -884,3 +884,17 @@ class TestCmdDoctorJson:
         out = capsys.readouterr().out
         parsed = json.loads(out)
         assert "checks" in parsed
+
+
+def test_the_launchd_daemon_is_not_throttled(tmp_path, monkeypatch):
+    """Every agent waits on it; launchd limits the disk reads of a job that names no type."""
+    import plistlib
+    from types import SimpleNamespace
+
+    from cairn import cli
+    written = tmp_path / "com.cairn.mcp-daemon.plist"
+    monkeypatch.setattr(cli, "_PLIST_DEST", written)
+    monkeypatch.setattr(cli, "CAIRN_DIR", tmp_path)
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stderr=""))
+    cli._serve_install(None)
+    assert plistlib.loads(written.read_bytes())["ProcessType"] == "Interactive"
