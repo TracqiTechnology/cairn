@@ -867,6 +867,71 @@ def test_shortening_that_fails_changes_nothing(detailed, store, monkeypatch):
     assert everything(path) == before
 
 
+def test_storing_the_original_text_again_is_not_lost(detailed, store):
+    path, node = detailed
+    D.shorten(store, [planned(node)])
+    again = store.store(content=MIXED, metadata={"event_type": "decision", "project": "mxt"}, skip_inference=True)
+    assert (row(path, again)[0], store.get_node(again).content) == ("active", MIXED)
+
+
+def test_deleting_a_shortened_memory_deletes_its_original(detailed, store):
+    path, node = detailed
+    D.shorten(store, [planned(node)])
+    original = row(path, node)[1]["original"]
+    assert store.delete_node(node)
+    assert store.get_node(original) is None
+    assert MIXED not in [m[2] for m in everything(path)["memories"]]
+
+
+def test_an_original_expires_with_its_memory(detailed, store):
+    path, node = detailed
+    store._conn.execute("UPDATE memories SET ttl_seconds = 60 WHERE node_id = ?", (node,))
+    store._conn.commit()
+    D.shorten(store, [planned(node)])
+    store._conn.execute("UPDATE memories SET created_at = '2026-01-01T00:00:00+00:00' WHERE ttl_seconds = 60")
+    store._conn.commit()
+    assert store.cleanup_expired() == 2
+
+
+def test_an_export_keeps_what_is_archived_archived(detailed, store, tmp_path):
+    path, node = detailed
+    D.shorten(store, [planned(node)])
+    store.export_to_file(tmp_path / "export.json")
+    store.import_from_file(tmp_path / "export.json")
+    with sqlite3.connect(path) as conn:
+        assert dict(conn.execute("SELECT content, status FROM memories")) == {
+            LESSON: "active", MIXED: "archived", RECORD: "active"}
+
+
+def test_backfill_leaves_an_original_out_of_the_index(detailed, store):
+    path, node = detailed
+    before = store._conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()
+    D.shorten(store, [planned(node)])
+    late = store.store(content="Stored while the model was down.", metadata={"event_type": "decision"},
+                       skip_inference=True)
+    for table, key in (("memory_embeddings", "memory_id"), ("memories_vec", "rowid")):
+        store._conn.execute(f"DELETE FROM {table} WHERE {key} = (SELECT id FROM memories WHERE node_id = ?)", (late,))
+    store._conn.commit()
+    result = store.backfill_embeddings()
+    assert (result["backfilled"], result["remaining"]) == (1, 0)
+    assert store._conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0] == before[0] + 1
+
+
+@pytest.mark.parametrize("metadata", ["{broken", "[]", "null", None])
+def test_a_memory_with_odd_metadata_does_not_stop_the_others(detailed, store, says, metadata):
+    path, node = detailed
+    odd = store.store(content=MIXED + " Odd.", metadata={"event_type": "decision", "project": "x"}, skip_inference=True)
+    store._conn.execute("UPDATE memories SET metadata = ? WHERE node_id = ?", (metadata, odd))
+    store._conn.commit()
+    says(short())
+    plan = D.plan_shorten(path, mixed_reviews((node, MIXED), (odd, MIXED + " Odd.")))
+    assert len(plan["shorten"]) == 2
+    run, count = D.shorten(store, plan["shorten"])
+    assert count == (2 if metadata is None else 1)  # no metadata at all is fine
+    assert store._conn.execute("SELECT content FROM memories WHERE node_id = ?", (node,)).fetchone() == (LESSON,)
+    assert D.undo(store, run) == count
+
+
 def test_queries_for_a_text_that_was_shortened_meanwhile_are_dropped(store, monkeypatch):
     from cairn import enrichment
     node = store.store(content=MIXED, metadata={"event_type": "decision", "project": "mxt"}, skip_inference=True)

@@ -127,6 +127,8 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
 ### Fixed
 - **Enrichment asked the LLM about archived memories**, and wrote its queries
   to a memory whose text had changed while it waited.
+- **An export and import made archived memories active again.** The export now
+  carries each memory's status. Backfill no longer embeds archived memories.
 - **Archived memories stayed visible in five places.** The session welcome,
   the timeline, context items by type, `query_by_type` and `find_similar`
   checked only for superseded rows, or for none.

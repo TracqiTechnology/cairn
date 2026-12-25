@@ -628,8 +628,8 @@ def plan_shorten(db_path: str, reports: Sequence[Dict[str, Any]], keep: Iterable
     try:
         # Each round would lose a little more of what the original said.
         before = {i for i, in conn.execute(
-            "SELECT node_id FROM memories WHERE json_valid(metadata) "
-            "AND json_extract(metadata, '$.shortened_by') IS NOT NULL")}
+            "SELECT node_id FROM memories WHERE CASE WHEN json_valid(metadata) "
+            "THEN json_extract(metadata, '$.shortened_by') END IS NOT NULL")}
     finally:
         conn.close()
     entries = []
@@ -706,8 +706,9 @@ def shorten(db: Any, entries: Sequence[Dict[str, Any]]) -> Tuple[str, int]:
     run = f"dream-{now:%Y%m%dT%H%M%S}-{uuid4().hex[:4]}"
     count = 0
     with db._lock:
+        # Without its hashes the original cannot swallow its own text when an agent stores it again.
         columns = ", ".join(name for _, name, *_ in db._exec("PRAGMA table_info(memories)").fetchall()
-                            if name not in ("id", "node_id", "metadata", "status", "ttl_seconds"))
+                            if name not in ("id", "node_id", "metadata", "status", "content_hash", "canonical_hash"))
         try:
             for e in entries:
                 if _RULING_TYPES & {e["type"]} or _ruling_pattern(people).search(e["text"]):
@@ -717,7 +718,8 @@ def shorten(db: Any, entries: Sequence[Dict[str, Any]]) -> Tuple[str, int]:
                     f"INSERT INTO memories (node_id, status, metadata, {columns}) "
                     "SELECT ?, 'archived', json_set(COALESCE(metadata, '{}'), '$.archived', 1, '$.archived_by', ?, "
                     f"'$.archived_at', ?, '$.original_of', node_id, '$.shortened_to', ?), {columns} "
-                    f"FROM memories WHERE node_id = ? AND content = ? AND event_type = ? AND {_ACTIVE}",
+                    f"FROM memories WHERE node_id = ? AND content = ? AND event_type = ? AND {_ACTIVE} "
+                    "AND (metadata IS NULL OR CASE WHEN json_valid(metadata) THEN json_type(metadata) = 'object' END)",
                     (original, run, now.isoformat(), _hashes(e["short"])[0], e["id"], e["text"], e["type"]),
                 ).rowcount:
                     continue
@@ -772,4 +774,6 @@ def _restore_text(db: Any, original: str, vectors: Tuple[bytes, Optional[bytes]]
     meta.update({k: kept[k] for k in _ABOUT_THE_TEXT if k in kept})
     _write_text(db, row_id, text, meta, keywords, vectors)
     db._exec("DELETE FROM memories WHERE id = ?", (copy_id,))  # its text is back where it came from
+    if db._vec_available:
+        db._exec("DELETE FROM memories_vec WHERE rowid = ?", (copy_id,))
     return True

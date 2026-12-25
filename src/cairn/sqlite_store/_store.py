@@ -549,7 +549,7 @@ class StoreMixin:
 
     @_clears_query_cache
     def delete_node(self, node_id: str) -> bool:
-        """Delete a node and its edges."""
+        """Delete a node and its edges, and the original text of a shortened one."""
         with self._lock:
             # Get rowid + content + event_type for audit log before deletion
             row = self._exec(
@@ -566,6 +566,12 @@ class StoreMixin:
             # Log to forgetting audit trail before deleting
             self._log_forgetting(node_id, content, event_type, "user_deleted")
             self._queue_cloud_delete(rowid)
+
+            for original, in self._exec(
+                "SELECT node_id FROM memories WHERE status = 'archived' AND CASE WHEN json_valid(metadata) "
+                "THEN json_extract(metadata, '$.original_of') END = ?", (node_id,)
+            ).fetchall():
+                self.delete_node(original)
 
             self._exec("DELETE FROM memories WHERE node_id = ?", (node_id,))
             self._exec("DELETE FROM edges WHERE source_id = ? OR target_id = ?", (node_id, node_id))
