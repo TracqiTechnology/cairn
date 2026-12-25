@@ -19,6 +19,7 @@ import hashlib
 import logging
 import math
 import os
+import threading
 
 __all__ = [
     "generate_embedding",
@@ -60,6 +61,8 @@ _LOAD_ATTEMPTED = False  # Circuit breaker: don't retry after first failure
 _EMBEDDING_MODEL_NAME = "gte-modernbert-base"
 _EMBEDDING_MODEL_VERSION = "v1"
 _EMBEDDING_CACHE: OrderedDict = OrderedDict()
+_CACHE_LOCK = threading.Lock()  # look-up-then-touch and insert-then-evict span several cache calls
+_LOAD_LOCK = threading.Lock()  # one loader; everyone else waits for its result
 _CACHE_MAX = int(os.environ.get("CAIRN_EMBEDDING_CACHE_MAX", "512"))
 _EMBEDDING_CACHE_MAX = _CACHE_MAX
 
@@ -343,7 +346,21 @@ def _get_onnx_model_dir() -> Optional[str]:
 
 
 def _get_embedding_model():
-    """Lazy-load the embedding model.
+    """The embedding model, loaded on first use.
+
+    Concurrent first callers wait for one load. Without the lock each of them
+    loaded its own copy and spent an attempt, so the fourth found the circuit
+    breaker open and silently embedded its text with the hash fallback.
+    """
+    model = _EMBEDDING_MODEL  # one read: the idle unloader may clear it at any time
+    if model is not None:
+        return model
+    with _LOAD_LOCK:
+        return _load_embedding_model()
+
+
+def _load_embedding_model():
+    """Load the embedding model. Call through :func:`_get_embedding_model`.
 
     Priority: ONNX Runtime (~90MB) > hash fallback (0 RAM).
     PyTorch/sentence-transformers gated behind CAIRN_ALLOW_PYTORCH_FALLBACK=1.
@@ -433,6 +450,9 @@ def _get_embedding_model():
                 sess_opts.log_severity_level = 4
                 sess_opts.log_verbosity_level = 0
                 sess_opts.enable_cpu_mem_arena = False  # Save ~50MB RAM
+                # Idle ONNX threads busy-wait by default. On a machine that is also
+                # building, that halves the speed of parallel queries.
+                sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
                 # CPU-only: CoreML leaks ~700KB/op in native memory on long-running
                 # processes (profiled Feb 2026). Speed difference is negligible for
                 # single 384-dim embeddings (<5ms either way).
@@ -633,12 +653,31 @@ def _onnx_encode(tokenizer, session, texts: List[str]) -> "np.ndarray":
     return embeddings / np.clip(norms, a_min=1e-9, a_max=None)
 
 
-_embedding_degraded = False
+_embedding_degraded = False  # the latest call, on whichever thread
+_thread_state = threading.local()  # .degraded: the latest call on this thread
 
 
 def is_embedding_degraded() -> bool:
-    """Return True if the last embedding call fell back to hash embedding."""
-    return _embedding_degraded
+    """Return True if the last embedding call fell back to hash embedding.
+
+    Callers ask right after embedding, so a thread that has embedded gets the
+    answer for its own call: store() discards or tags a hash vector on this, and
+    another session's query must not answer for it. A thread that never embedded
+    gets the process-wide latest.
+    """
+    return getattr(_thread_state, "degraded", _embedding_degraded)
+
+
+def _set_degraded(value: bool) -> None:
+    global _embedding_degraded
+    _embedding_degraded = _thread_state.degraded = value
+
+
+def _cache_embedding(key: str, vector: List[float]) -> None:
+    with _CACHE_LOCK:
+        _EMBEDDING_CACHE[key] = vector
+        while len(_EMBEDDING_CACHE) > _EMBEDDING_CACHE_MAX:
+            _EMBEDDING_CACHE.popitem(last=False)
 
 
 def generate_embedding(
@@ -652,7 +691,7 @@ def generate_embedding(
     prefix-trained models; the prefix is applied BEFORE the cache key so
     query and document embeddings of identical text never collide in the LRU.
     """
-    global _LAST_EMBED_TIME, _embedding_degraded, _EMBEDDING_BACKEND
+    global _LAST_EMBED_TIME, _EMBEDDING_BACKEND
     # Check for idle-timeout unloading opportunity
     _maybe_unload_model()
 
@@ -662,11 +701,14 @@ def generate_embedding(
 
     # Local cache check first (works regardless of backend)
     cache_key = hashlib.md5(text.encode()).hexdigest()
-    if cache_key in _EMBEDDING_CACHE:
-        _EMBEDDING_CACHE.move_to_end(cache_key)
+    with _CACHE_LOCK:
+        cached = _EMBEDDING_CACHE.get(cache_key)
+        if cached is not None:
+            _EMBEDDING_CACHE.move_to_end(cache_key)
+    if cached is not None:
         _LAST_EMBED_TIME = _time_module.monotonic()
-        _embedding_degraded = False
-        return _EMBEDDING_CACHE[cache_key]
+        _set_degraded(False)
+        return cached
 
     # Try shared embedding daemon first (avoids per-process model loading)
     global _EMBEDDING_CLIENT_UNAVAILABLE
@@ -683,11 +725,9 @@ def generate_embedding(
         if client is not None:
             result = client.embed_single(text)
             if result is not None:
-                _EMBEDDING_CACHE[cache_key] = result
-                while len(_EMBEDDING_CACHE) > _EMBEDDING_CACHE_MAX:
-                    _EMBEDDING_CACHE.popitem(last=False)
+                _cache_embedding(cache_key, result)
                 _LAST_EMBED_TIME = _time_module.monotonic()
-                _embedding_degraded = False
+                _set_degraded(False)
                 _EMBEDDING_BACKEND = "daemon"
                 return result
     except Exception as e:
@@ -708,18 +748,16 @@ def generate_embedding(
                 else:
                     embedding = model.encode(text, normalize_embeddings=True)
                     result = embedding.tolist()
-                _EMBEDDING_CACHE[cache_key] = result
-                while len(_EMBEDDING_CACHE) > _EMBEDDING_CACHE_MAX:
-                    _EMBEDDING_CACHE.popitem(last=False)
+                _cache_embedding(cache_key, result)
                 _LAST_EMBED_TIME = _time_module.monotonic()
-                _embedding_degraded = False
+                _set_degraded(False)
                 return result
             else:
                 logger.warning("Embedding model is None, circuit-breaker tripped. Using hash fallback.")
         except Exception as e:
             logger.warning(f"Embedding generation failed, falling back to hash: {e}")
 
-    _embedding_degraded = True
+    _set_degraded(True)
     return _hash_embedding(text, dimension)
 
 

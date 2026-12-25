@@ -109,6 +109,7 @@ class RetrievalContext:
     # cache / timing
     cache_key: Any
     now_mono: float
+    cache_generation: int = 0  # as the query began; any write since then bumps the store's
     # caller does its own access/log accounting (see QueryMixin.record_surfacing)
     ambient: bool = False
     # hard project scope: a lower-cased slug, "" for none (see QueryMixin.query)
@@ -213,6 +214,7 @@ class QueryMixin:
 
         # --- Query result cache: check (tiered TTL #2) ---
         _cache_key = None
+        _cache_generation = self._cache_generation
         if use_cache:
             _cache_key = (
                 query_text, limit, session_id,
@@ -285,7 +287,8 @@ class QueryMixin:
                 if _cache_key is not None:
                     confidence = sum(r.relevance for r in final[:3]) / min(len(final), 3) if final else 0.0
                     with self._cache_lock:
-                        self._query_cache[_cache_key] = (now_mono, final, confidence)
+                        if self._cache_generation == _cache_generation:
+                            self._query_cache[_cache_key] = (now_mono, final, confidence)
                         while len(self._query_cache) > _QUERY_CACHE_MAX:
                             self._query_cache.popitem(last=False)
                 self._record_timing("read", (_time.monotonic() - _t0_agency) * 1000)
@@ -333,7 +336,8 @@ class QueryMixin:
             skip_vec=skip_vec, query_embedding=query_embedding,
             pw_vec=pw_vec, pw_text=pw_text, pw_word=pw_word, pw_ctx=pw_ctx, pw_graph=pw_graph,
             ctx_min_vec=ctx_min_vec, ctx_min_text=ctx_min_text, ctx_min_composite=ctx_min_composite,
-            cache_key=_cache_key, now_mono=now_mono, ambient=ambient,
+            cache_key=_cache_key, cache_generation=_cache_generation,
+            now_mono=now_mono, ambient=ambient,
             strict_project=(strict_project or "").strip().lower(),
         )
 
@@ -1254,7 +1258,9 @@ class QueryMixin:
                 ce_scores = cross_encoder_score(
                     query_text, passages, temporal_metadata=temporal_meta,
                 )
-                if ce_scores is not None and len(ce_scores) == len(top_ids_for_rerank):
+                if ce_scores is None and _ce_mode == "relevance":
+                    self._order_by_relevance(ctx, top_ids_for_rerank, None)
+                elif ce_scores is not None and len(ce_scores) == len(top_ids_for_rerank):
                     # Normalize CE scores to [0, 1] range
                     ce_min = min(ce_scores)
                     ce_max = max(ce_scores)
@@ -1296,24 +1302,7 @@ class QueryMixin:
                             top_score = max(node_scores[n] for n in top_ids_for_rerank)
                             node_scores[top_ids_for_rerank[best_i]] = top_score * 1.01
                     elif _ce_mode == "relevance":
-                        cos = self._candidate_cosines(ctx, top_ids_for_rerank)
-                        rel = {}
-                        for i, nid in enumerate(top_ids_for_rerank):
-                            ctx.match_ce[nid] = float(ce_scores[i])
-                            if nid in cos:
-                                ctx.match_cos[nid] = cos[nid]
-                            prior = (self._prior_factor(all_results[nid])
-                                     * ctx.temporal_factor.get(nid, 1.0))
-                            if ctx.scope == "prefer_project" and ctx.project_path:
-                                node_project = all_results[nid].metadata.get("project", "")
-                                if node_project and node_project != ctx.project_path:
-                                    prior *= _OTHER_PROJECT_PRIOR
-                            rel[nid] = (cos.get(nid, 0.0) + _RELEVANCE_CE_WEIGHT * float(ce_scores[i])
-                                        + _RELEVANCE_PRIOR_WEIGHT * math.log(max(prior, 1e-6)))
-                        existing = sorted(
-                            (node_scores[nid] for nid in top_ids_for_rerank), reverse=True)
-                        for slot, nid in enumerate(sorted(top_ids_for_rerank, key=rel.get, reverse=True)):
-                            node_scores[nid] = existing[slot]
+                        self._order_by_relevance(ctx, top_ids_for_rerank, ce_scores)
                     elif _ce_mode == "resort":
                         # Full re-sort: permute the EXISTING fused scores among
                         # the reranked candidates in CE order. The score
@@ -1348,6 +1337,41 @@ class QueryMixin:
                 pass  # reranker module not available
             except Exception as e:
                 logger.debug("Cross-encoder reranking failed: %s", e)
+
+    def _order_by_relevance(
+        self, ctx: "RetrievalContext", node_ids: List[str], ce_scores: Optional[List[float]],
+    ) -> None:
+        """Reorder the candidates by query cosine, cross-encoder score and prior.
+
+        The fused scores are handed out again in the new order, so downstream
+        floors keep their meaning. Without cross-encoder scores (disabled, not
+        installed, or out of time) cosine and prior decide alone, unless the
+        cosines are missing or come from the hash fallback.
+        """
+        cos = self._candidate_cosines(ctx, node_ids)
+        if ce_scores is None:
+            from cairn.embedding import is_embedding_degraded
+
+            if len(cos) < len(node_ids) or is_embedding_degraded():
+                return
+        node_scores = ctx.node_scores
+        rel = {}
+        for i, nid in enumerate(node_ids):
+            if nid in cos:
+                ctx.match_cos[nid] = cos[nid]
+            prior = (self._prior_factor(ctx.all_results[nid])
+                     * ctx.temporal_factor.get(nid, 1.0))
+            if ctx.scope == "prefer_project" and ctx.project_path:
+                node_project = ctx.all_results[nid].metadata.get("project", "")
+                if node_project and node_project != ctx.project_path:
+                    prior *= _OTHER_PROJECT_PRIOR
+            rel[nid] = cos.get(nid, 0.0) + _RELEVANCE_PRIOR_WEIGHT * math.log(max(prior, 1e-6))
+            if ce_scores is not None:
+                ctx.match_ce[nid] = float(ce_scores[i])
+                rel[nid] += _RELEVANCE_CE_WEIGHT * float(ce_scores[i])
+        existing = sorted((node_scores[nid] for nid in node_ids), reverse=True)
+        for slot, nid in enumerate(sorted(node_ids, key=rel.get, reverse=True)):
+            node_scores[nid] = existing[slot]
 
     def _adaptive_retry_query(
         self,
@@ -1569,17 +1593,17 @@ class QueryMixin:
         # --- Query result cache: store (tiered TTL #2) ---
         if _cache_key is not None:
             with self._cache_lock:
-                self._query_cache[_cache_key] = (now_mono, deduped, _confidence)
+                # A write since this query began cleared the cache; results
+                # from before it must not go back in.
+                if self._cache_generation == ctx.cache_generation:
+                    self._query_cache[_cache_key] = (now_mono, deduped, _confidence)
                 while len(self._query_cache) > _QUERY_CACHE_MAX:
                     self._query_cache.popitem(last=False)
         if session_id and deduped:
-            self._session_cache[session_id] = deduped
-            if len(self._session_cache) > _SESSION_CACHE_MAX:
-                try:
-                    oldest = next(iter(self._session_cache))
-                    del self._session_cache[oldest]
-                except StopIteration:
-                    pass
+            with self._cache_lock:
+                self._session_cache[session_id] = deduped
+                if len(self._session_cache) > _SESSION_CACHE_MAX:
+                    del self._session_cache[next(iter(self._session_cache))]
 
         # --- A/B feedback tracking: record retrieval context for returned results ---
         # (skipped for ambient callers: a candidate the caller may never show

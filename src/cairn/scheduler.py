@@ -228,11 +228,13 @@ def _job_eval() -> None:
         logger.info("eval: no frozen probe set under %s — skipped", _cairn_home() / "eval")
         return
     from cairn.evaluation.retrieval_eval import run_evaluation_v2, snapshot_db, write_history_row
+    from cairn.reranker import time_limit
 
     workdir = tempfile.mkdtemp(prefix="cairn-eval-")
     try:
         snapshot = snapshot_db(str(live), dest_dir=workdir)
-        report = run_evaluation_v2(str(probes[-1]), db_path=snapshot, top_k=5)
+        with time_limit(None):
+            report = run_evaluation_v2(str(probes[-1]), db_path=snapshot, top_k=5)
         write_history_row(report)
         logger.info("eval: %s — MRR %.3f, nDCG %.3f, hit rate %.3f over %d probes",
                     probes[-1].name, report.mrr, report.ndcg_at_k, report.hit_rate,

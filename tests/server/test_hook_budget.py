@@ -66,6 +66,19 @@ class TestSurfacingBudget:
         assert "late block" in second["output"], "the overrun's block must reach the next edit"
         assert "next block" in second["output"]
 
+    def test_reranking_leaves_time_to_answer_within_the_budget(self, monkeypatch):
+        """The daemon's rerank limit is meant for queries. Surfacing has less
+        time than that, and a rerank that uses it all defers every block."""
+        from cairn import reranker
+
+        monkeypatch.setenv("CAIRN_CE_BUDGET_MS", "1500")
+        monkeypatch.setattr(H, "_cfg", lambda: _cfg(budget_ms=800))
+        monkeypatch.setattr(H, "_do_surface", lambda payload: str(reranker._time_limit_s()))
+
+        out = asyncio.run(H._dispatch("surface_memories", _payload()))["output"]
+
+        assert float(out) < 0.8
+
     def test_late_block_is_delivered_once_and_only_to_its_session(self, monkeypatch):
         monkeypatch.setattr(H, "_cfg", lambda: _cfg(budget_ms=50))
         release = threading.Event()

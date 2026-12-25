@@ -2165,7 +2165,10 @@ async def _run_or_submit_maintain(
     from cairn.server.mcp_server import _SQLITE_EXECUTOR
 
     if wait:
-        loop = asyncio.get_running_loop()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return mcp_response(fn())  # the server already runs us in a worker thread
         result = await loop.run_in_executor(_SQLITE_EXECUTOR, fn)
         return mcp_response(result)
 

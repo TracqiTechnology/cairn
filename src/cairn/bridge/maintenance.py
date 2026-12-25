@@ -4,9 +4,10 @@ import logging
 import re
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import cairn.bridge as _bridge
+from cairn.project_scope import resolve_project
 from cairn.types import TTLCategory
 
 logger = logging.getLogger("cairn.bridge")
@@ -179,6 +180,66 @@ def _smart_extract(cluster) -> str:
     return consolidated
 
 
+def _clusters_within_scope(
+    db, nodes: List, similarity_threshold: float, min_cluster_size: int,
+) -> List[Tuple[Tuple[str, str], List]]:
+    """Group similar memories, never across a project or an entity.
+
+    Both are hard filters on every scoped query, so a node that replaces memories
+    from two scopes can be found from neither. Returns ``((project, entity_id),
+    members)`` pairs, ``""`` standing for unscoped.
+    """
+    info = db._supersession_info([n.id for n in nodes])
+
+    def _scope(node) -> Tuple[str, str]:
+        row = info.get(node.id, {})
+        return resolve_project(row.get("project")), row.get("entity_id") or ""
+
+    def _norm(text: str) -> set:
+        return {re.sub(r"[^\w]", "", w) for w in text.lower().split() if len(w) > 3}
+
+    rows = [(node, _scope(node), _norm(node.content)) for node in nodes]
+    assigned: set = set()
+    clusters: List[Tuple[Tuple[str, str], List]] = []
+
+    for i, (node_i, scope_i, words_i) in enumerate(rows):
+        if node_i.id in assigned or not words_i:
+            continue
+        cluster = [node_i]
+        assigned.add(node_i.id)
+        for node_j, scope_j, words_j in rows[i + 1:]:
+            if node_j.id in assigned or not words_j or scope_j != scope_i:
+                continue
+            if len(words_i & words_j) / len(words_i | words_j) >= similarity_threshold:
+                cluster.append(node_j)
+                assigned.add(node_j.id)
+        if len(cluster) >= min_cluster_size:
+            clusters.append((scope_i, cluster))
+
+    return clusters
+
+
+def _store_in_scope(db, scope: Tuple[str, str], content: str, meta: Dict[str, Any],
+                    ttl_seconds: Optional[int]) -> str:
+    """Store a consolidated node in the scope of the memories it replaces."""
+    project, entity_id = scope
+    if project:
+        meta["project"] = project
+    if entity_id:
+        meta["entity_id"] = entity_id
+    new_id = db.store(
+        content=content, metadata=meta, entity_id=entity_id or None,
+        ttl_seconds=ttl_seconds, skip_inference=True,  # Bypass embedding dedup
+    )
+    if not project:
+        # store() files a memory without a project under the working directory's
+        # repository. These members had none, so their replacement has none.
+        with db._lock:
+            db._conn.execute("UPDATE memories SET project = NULL WHERE node_id = ?", (new_id,))
+            db._commit()
+    return new_id
+
+
 def compact(
     event_type: str = "lesson_learned",
     similarity_threshold: float = 0.60,
@@ -189,7 +250,8 @@ def compact(
 
     Unlike deduplicate() which removes exact/near duplicates, compact() finds
     clusters of semantically related memories and creates new summary nodes
-    that consolidate the knowledge, marking originals as superseded.
+    that consolidate the knowledge, marking originals as superseded. A cluster
+    never spans projects or entities, and its summary node keeps their scope.
 
     Returns formatted markdown report.
     """
@@ -210,38 +272,7 @@ def compact(
             f"(minimum cluster size: {min_cluster_size}). Nothing to compact.\n"
         )
 
-    # Build word sets for Jaccard clustering
-    def _norm(text: str) -> set:
-        return {re.sub(r"[^\w]", "", w) for w in text.lower().split() if len(w) > 3}
-
-    node_words = [(node, _norm(node.content)) for node in candidates]
-
-    # Union-find style clustering
-    assigned: set = set()
-    clusters: List[List] = []
-
-    for i in range(len(node_words)):
-        if len(assigned) >= len(node_words):
-            break  # All items assigned, no more clusters possible
-        node_i, words_i = node_words[i]
-        if node_i.id in assigned or not words_i:
-            continue
-
-        cluster = [node_i]
-        assigned.add(node_i.id)
-
-        for j in range(i + 1, len(node_words)):
-            node_j, words_j = node_words[j]
-            if node_j.id in assigned or not words_j:
-                continue
-            intersection = len(words_i & words_j)
-            union = len(words_i | words_j)
-            if union and (intersection / union) >= similarity_threshold:
-                cluster.append(node_j)
-                assigned.add(node_j.id)
-
-        if len(cluster) >= min_cluster_size:
-            clusters.append(cluster)
+    clusters = _clusters_within_scope(db, candidates, similarity_threshold, min_cluster_size)
 
     if not clusters:
         return (
@@ -259,7 +290,7 @@ def compact(
     total_compacted = 0
     total_created = 0
 
-    for ci, cluster in enumerate(clusters, 1):
+    for ci, (scope, cluster) in enumerate(clusters, 1):
         # Sort by content length (longest first — most information)
         cluster.sort(key=lambda n: len(n.content), reverse=True)
 
@@ -304,12 +335,8 @@ def compact(
                 "tags": sorted(merged_tags)[:15],
                 "consolidation_quality": round(consolidation_quality, 2),
             }
-            new_id = db.store(
-                content=compact_content,
-                metadata=meta,
-                ttl_seconds=TTLCategory.for_event_type(event_type),
-                skip_inference=True,  # Bypass embedding dedup
-            )
+            new_id = _store_in_scope(db, scope, compact_content, meta,
+                                     TTLCategory.for_event_type(event_type))
             db.update_node(new_id, access_count=total_access)
 
             # Mark originals as superseded + log to forgetting audit trail
@@ -331,7 +358,7 @@ def compact(
 
     output += "---\n"
     if dry_run:
-        output += f"**Would compact:** {sum(len(c) for c in clusters)} memories into {len(clusters)} nodes\n"
+        output += f"**Would compact:** {sum(len(c) for _, c in clusters)} memories into {len(clusters)} nodes\n"
     else:
         output += f"**Compacted:** {total_compacted} memories into {total_created} consolidated nodes\n"
 
@@ -605,36 +632,7 @@ def synthesize_system_insights(
             f"(minimum cluster size: {min_cluster_size}). Nothing to synthesize.\n"
         )
 
-    # Jaccard clustering (same algorithm as compact())
-    def _norm(text: str) -> set:
-        return {re.sub(r"[^\w]", "", w) for w in text.lower().split() if len(w) > 3}
-
-    node_words = [(node, _norm(node.content)) for node in candidates]
-    assigned: set = set()
-    clusters: List[List] = []
-
-    for i in range(len(node_words)):
-        if len(assigned) >= len(node_words):
-            break
-        node_i, words_i = node_words[i]
-        if node_i.id in assigned or not words_i:
-            continue
-
-        cluster = [node_i]
-        assigned.add(node_i.id)
-
-        for j in range(i + 1, len(node_words)):
-            node_j, words_j = node_words[j]
-            if node_j.id in assigned or not words_j:
-                continue
-            intersection = len(words_i & words_j)
-            union = len(words_i | words_j)
-            if union and (intersection / union) >= similarity_threshold:
-                cluster.append(node_j)
-                assigned.add(node_j.id)
-
-        if len(cluster) >= min_cluster_size:
-            clusters.append(cluster)
+    clusters = _clusters_within_scope(db, candidates, similarity_threshold, min_cluster_size)
 
     if not clusters:
         return (
@@ -650,7 +648,7 @@ def synthesize_system_insights(
     total_compacted = 0
     total_created = 0
 
-    for ci, cluster in enumerate(clusters, 1):
+    for ci, (scope, cluster) in enumerate(clusters, 1):
         cluster.sort(key=lambda n: len(n.content), reverse=True)
         consolidated = _smart_extract(cluster)
 
@@ -688,12 +686,7 @@ def synthesize_system_insights(
                 "compacted_count": len(cluster),
                 "tags": sorted(merged_tags)[:15],
             }
-            new_id = db.store(
-                content=compact_content,
-                metadata=meta,
-                ttl_seconds=None,  # Permanent
-                skip_inference=True,
-            )
+            new_id = _store_in_scope(db, scope, compact_content, meta, None)  # Permanent
             db.update_node(new_id, access_count=total_access)
 
             # Mark originals as superseded
@@ -715,7 +708,7 @@ def synthesize_system_insights(
 
     output += "---\n"
     if dry_run:
-        output += f"**Would synthesize:** {sum(len(c) for c in clusters)} insights into {len(clusters)} subsystem briefs\n"
+        output += f"**Would synthesize:** {sum(len(c) for _, c in clusters)} insights into {len(clusters)} subsystem briefs\n"
     else:
         output += f"**Synthesized:** {total_compacted} insights into {total_created} subsystem briefs\n"
 

@@ -95,15 +95,22 @@ def _wire_plugin_retrieval():
         logger.debug("Plugin profile registration failed: %s", e)
 
 # ---------------------------------------------------------------------------
-# Dedicated SQLite executor — serializes all blocking DB/hook work onto a
-# single thread, preventing the GIL+GC race in _pysqlite_query_execute that
-# caused SIGSEGV crashes under concurrent multi-thread SQLite access.
-# Also used as the default asyncio executor to cap thread growth.
+# Shared executor for blocking DB work: queries, hooks and maintenance. Its
+# threads share one SQLite connection, which is safe because every statement
+# on it takes the store's lock (sqlite_store._LockedConnection).
 # ---------------------------------------------------------------------------
 _SQLITE_EXECUTOR = ThreadPoolExecutor(
     max_workers=4 if os.environ.get("CAIRN_TRANSPORT", "").lower() == "http" else 2,
     thread_name_prefix="cairn-db",
 )
+
+# Every tool that is not in _CONCURRENT_TOOLS runs here, one call at a time in
+# arrival order. Those handlers read, decide and write in separate steps, and
+# store() leaves its contradiction results on the shared store object.
+_SERIAL_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cairn-tool")
+
+# Tools that only search, so calls may overlap each other and a write.
+_CONCURRENT_TOOLS = frozenset({"cairn_query"})
 
 # RSS memory watchdog threshold. Override with CAIRN_RSS_LIMIT_MB.
 #
@@ -161,11 +168,12 @@ def _close_on_exit():
         _close_store()
     except Exception as e:
         logger.debug("Store close at exit failed: %s", e)
-    # Shutdown background executor to release threads
-    try:
-        _SQLITE_EXECUTOR.shutdown(wait=False)
-    except Exception:
-        pass
+    # Shutdown background executors to release threads
+    for executor in (_SQLITE_EXECUTOR, _SERIAL_EXECUTOR):
+        try:
+            executor.shutdown(wait=False)
+        except Exception:
+            pass
 
 
 atexit.register(_close_on_exit)
@@ -268,6 +276,69 @@ async def list_tools() -> list[Tool]:
     ]
 
 
+def _run_to_completion(coro):
+    """Run a coroutine that never waits, without an event loop.
+
+    Core handlers are ``async def`` around blocking work and never suspend, so
+    stepping them once finishes them. ``asyncio.run()`` would also work, but a
+    new event loop per call grew the daemon by ~1.8 GB/hr.
+    """
+    try:
+        coro.send(None)
+    except StopIteration as done:
+        return done.value
+    coro.close()
+    raise RuntimeError("tool handler waited on the event loop; it cannot run in a worker thread")
+
+
+def _finish_call(result: dict, tool_name: str, session_id) -> str:
+    """Record the call in the usage tracker, so cairn_stats(utilization)
+    reflects MCP traffic, and return the text of the handler's response."""
+    try:
+        global _usage_tracker
+        if _usage_tracker is None:
+            from cairn.usage_tracker import UsageTracker
+            _usage_tracker = UsageTracker()
+        _usage_tracker.record(
+            session_id=session_id,
+            tool_name=tool_name, model="mcp-tool",
+            input_tokens=0, output_tokens=0,
+        )
+    except Exception:
+        logger.debug("usage tracking failed", exc_info=True)
+    content_list = result.get("content", [{}])
+    text = content_list[0].get("text", str(result)) if content_list else str(result)
+
+    # Release freed native memory after each tool call to prevent
+    # MALLOC_LARGE_REUSABLE accumulation (macOS holds freed pages)
+    _force_malloc_release()
+    return text
+
+
+async def _dispatch(handler, tool_name: str, arguments: dict) -> str:
+    """Run a tool off the event loop, so no call holds up another session.
+
+    *tool_name* is the tool that does the work: for cairn_call, the inner one.
+    """
+    session_id = arguments.get("session_id")
+
+    inner = handler
+    if handler is _CORE_HANDLERS.get("cairn_call"):
+        inner = _handlers_module._ALL_HANDLERS.get(tool_name, handler)
+    if inner not in _CORE_HANDLERS.values():
+        # A plugin's (or replaced) handler may really wait on the loop.
+        return _finish_call(await handler(arguments), tool_name, session_id)
+
+    # A maintenance action told to wait can take minutes; it must not hold up
+    # stores, so it takes a shared worker.
+    inner_args = (arguments.get("args") or {}) if inner is not handler else arguments
+    concurrent = tool_name in _CONCURRENT_TOOLS or bool(inner_args.get("wait"))
+    return await asyncio.get_running_loop().run_in_executor(
+        _SQLITE_EXECUTOR if concurrent else _SERIAL_EXECUTOR,
+        lambda: _finish_call(_run_to_completion(handler(arguments)), tool_name, session_id),
+    )
+
+
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     """Dispatch tool call to the appropriate handler."""
     global _last_activity
@@ -290,33 +361,7 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
         return [TextContent(type="text", text=f"Unknown tool: {name}")]
 
     try:
-        # Handlers are async def wrapping synchronous DB/embedding work.
-        # Call them directly — the previous run_in_executor + asyncio.run()
-        # pattern created a new event loop per call, causing ~1.8 GB/hr memory
-        # growth from fragmentation and retained references.
-        result = await handler(arguments)
-        # Record the tool call in the usage tracker so cairn_stats(utilization)
-        # reflects MCP traffic (previously only LLM calls were counted).
-        try:
-            global _usage_tracker
-            if _usage_tracker is None:
-                from cairn.usage_tracker import UsageTracker
-                _usage_tracker = UsageTracker()
-            _usage_tracker.record(
-                session_id=arguments.get("session_id"),
-                tool_name=rate_name, model="mcp-tool",
-                input_tokens=0, output_tokens=0,
-            )
-        except Exception:
-            logger.debug("usage tracking failed", exc_info=True)
-        # Extract text from MCP response format
-        content_list = result.get("content", [{}])
-        text = content_list[0].get("text", str(result)) if content_list else str(result)
-
-        # Release freed native memory after each tool call to prevent
-        # MALLOC_LARGE_REUSABLE accumulation (macOS holds freed pages)
-        _force_malloc_release()
-
+        text = await _dispatch(handler, rate_name, arguments)
         return [TextContent(type="text", text=text)]
     except Exception as e:
         logger.error("Tool %s failed: %s", name, e, exc_info=True)
@@ -804,12 +849,10 @@ async def main():
     # grows ~200 MB/min. Disable it since we only use ONNX for embeddings.
     os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
     os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "0")
-    # Disable in-process cross-encoder reranker in HTTP daemon mode.
-    # The bge-reranker-v2-m3 ONNX model costs ~2 GB RSS. With multiple
-    # concurrent sessions the daemon easily hits the RSS limit and enters
-    # a crash loop. Embedding similarity alone is sufficient for query quality.
+    # Rerank within a time limit: callers of the shared daemon give up after a
+    # few seconds, and a busy machine can make one rerank take that long.
     if _TRANSPORT == "http":
-        os.environ.setdefault("CAIRN_CROSS_ENCODER", "0")
+        os.environ.setdefault("CAIRN_CE_BUDGET_MS", "1500")
     # Cap asyncio's default executor — prevents unbounded thread growth from
     # run_in_executor(None, ...) calls (was reaching 49-64 threads at crash).
     # Note: the surfacing hook (hook_server) shares _SQLITE_EXECUTOR with MCP
@@ -857,6 +900,10 @@ async def main():
     # Prewarm embedding: try shared daemon first, fall back to in-process ONNX.
     # Daemon eliminates per-process model duplication (~170MB each).
     async def _prewarm():
+        if _TRANSPORT == "http":
+            # Off the loop, and not awaited first: the embedder matters more.
+            from cairn.reranker import preload_reranker_model
+            loop.run_in_executor(None, preload_reranker_model)
         # Try daemon with retries (daemon may be busy handling another MCP server)
         for _attempt in range(3):
             try:

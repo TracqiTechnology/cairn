@@ -374,7 +374,7 @@ class TestNewHandlers:
             from cairn.server.handlers import handle_cairn_compact
             reset_memory()
 
-            result = await handle_cairn_compact({"dry_run": True})
+            result = await handle_cairn_compact({"dry_run": True, "wait": True})
             assert "content" in result
             assert not result.get("isError")
         finally:

@@ -31,6 +31,7 @@ unexpected hook can never do harm.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -996,8 +997,16 @@ async def _surface_within_budget(payload: Dict[str, Any], worker=None) -> str:
 
     key = str(payload.get("session_id") or payload.get("project") or "")
     late = _collect_late_block(key)
-    future = loop.run_in_executor(_SQLITE_EXECUTOR, worker or _do_surface, payload)
     budget_s = float(_cfg().get("budget_ms", 0) or 0) / 1000.0
+
+    def _run() -> str:
+        from cairn.reranker import time_limit
+
+        # Half the budget, so there is time left to answer without a rerank.
+        with time_limit(budget_s / 2) if budget_s > 0 else contextlib.nullcontext():
+            return (worker or _do_surface)(payload)
+
+    future = loop.run_in_executor(_SQLITE_EXECUTOR, _run)
     if budget_s <= 0:
         block = await future
     else:
