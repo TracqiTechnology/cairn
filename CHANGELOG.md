@@ -11,6 +11,17 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
 13,400 logged queries).
 
 ### Added
+- **`cairn dream`, a trial of an LLM review of the knowledge memories.** It
+  reads decisions, lessons and rulings in groups of near neighbours and lists
+  which ones it would archive (records of how something was built), shorten to
+  the reasons and lessons they hold, or replace by a newer one. It opens the store read-only and
+  changes nothing. Rulings are never archived or reworded, an answer that does
+  not cover a group is dropped, and a lesson may not add a number or name its
+  memory does not have. `dream.model` and `dream.reasoning_effort` in
+  config.json pick the reviewer.
+- **What to store: why, not how.** The server instructions, `cairn_store` and
+  the CLAUDE.md block ask for why something was done, why it was done that way
+  and the lessons learned. The repo, git history and PRs carry how.
 - **File-keyed surfacing.** The first time a session reads or edits a file,
   the memories whose `metadata.paths` name it are shown first ("About
   <path>:"), by exact path rather than similarity, once per session. A path

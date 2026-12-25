@@ -45,7 +45,7 @@ class ToolSpec:
 _CORE_SCHEMAS = [
     {
         "name": "cairn_store",
-        "description": "Store a memory. Store only what the repo, git history and PRs can't tell a later agent: gotchas (symptom, cause, fix), contracts between repos or services, why a decision was made and what was rejected, environment facts, and user preferences ('remember this'). Not what shipped or what you did. Give a one-line summary; it is what later agents see.",
+        "description": "Store a memory: why, not how. The repo, git history and PRs carry how. Store why something was done, why it was done that way and what was rejected, lessons learned on the way (gotchas: symptom, cause, fix), contracts between repos or services, environment facts, and user preferences ('remember this'). Not what shipped or what you did. Give a one-line summary; it is what later agents see.",
         "inputSchema": {
             "type": "object",
             "properties": {

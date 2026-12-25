@@ -13,7 +13,7 @@ Cairn stores memories in one local SQLite database, so every agent session on th
 
 A query runs over four channels (vector similarity, BM25 through FTS5, a time range, and tags and entities), fuses them with Reciprocal Rank Fusion, and reranks the top results with a local cross-encoder. The embedding model is `gte-modernbert-base`. See [architecture](../architecture.md#search-pipeline).
 
-Use memory to persist what the repo and git history cannot tell a later agent: gotchas (symptom, cause, fix), contracts between repos or services, why a decision was made and what was rejected, environment facts, and user preferences.
+Use memory to persist why, not how; the repo and git history carry how. Store why something was done, why it was done that way and what was rejected, lessons learned on the way (gotchas: symptom, cause, fix), contracts between repos or services, environment facts, and user preferences.
 
 ## Quick Example
 
