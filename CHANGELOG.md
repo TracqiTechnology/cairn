@@ -119,6 +119,8 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   and PRs can't tell a later agent.
 
 ### Fixed
+- **An export and import made archived memories active again.** The export now
+  carries each memory's status. Backfill and enrichment skip archived memories.
 - **The launchd daemon no longer has its disk reads throttled.** Its job named
   no `ProcessType`, so macOS limited its I/O, and on a busy disk loading a
   model stalled every session for a minute or more. Run `cairn serve install`

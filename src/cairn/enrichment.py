@@ -116,6 +116,7 @@ def enrich_pending(store, limit: int = 50, min_age_hours: float = MIN_AGE_HOURS)
             WHERE event_type IN ({placeholders})
               AND length(content) >= ?
               AND (metadata IS NULL OR metadata NOT LIKE '%"doc2query"%')
+              AND (status IS NULL OR status != 'archived')
             ORDER BY id DESC LIMIT ?""",
         (*ENRICH_ELIGIBLE_TYPES, MIN_CONTENT_CHARS, limit),
     ).fetchall()

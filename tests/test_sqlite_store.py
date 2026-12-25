@@ -1207,6 +1207,27 @@ class TestExportImportComprehensive:
         finally:
             s2.close()
 
+    def test_roundtrip_keeps_archived_memories_archived(self, store, tmp_cairn_dir):
+        store.store(content="Celery beat runs as one replica: two of them send every reminder twice")
+        hidden = store.store(content="PR 960 merged: added the reminders table and its endpoint")
+        store._conn.execute("UPDATE memories SET status = 'archived' WHERE node_id = ?", (hidden,))
+        store._conn.commit()
+        path = tmp_cairn_dir / "export_status.json"
+        store.export_to_file(path)
+        store.import_from_file(path)
+        assert dict(store._conn.execute("SELECT substr(content, 1, 6), status FROM memories").fetchall()) == {
+            "Celery": "active", "PR 960": "archived"}
+
+    def test_backfill_skips_archived_memories(self, store):
+        nodes = [store.store(content=text, metadata={"event_type": "decision"}, skip_inference=True) for text in (
+            "Celery beat runs as one replica", "PR 960 merged with the reminders table")]
+        store._conn.execute("UPDATE memories SET status = 'archived' WHERE node_id = ?", (nodes[1],))
+        store._conn.execute("DELETE FROM memory_embeddings")
+        store._conn.execute("DELETE FROM memories_vec")
+        store._conn.commit()
+        result = store.backfill_embeddings()
+        assert (result["backfilled"], result["remaining"]) == (1, 0)
+
     def test_roundtrip_preserves_count(self, store, tmp_cairn_dir):
         items = [
             "Webpack module federation for micro-frontend architecture",
