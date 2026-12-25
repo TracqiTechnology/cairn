@@ -29,6 +29,8 @@ def welcome(session_id: Optional[str] = None, project: Optional[str] = None) -> 
     """
     import time as _time_mod
 
+    from cairn.sqlite_store._search import _ACTIVE_STATUS_SQL
+
     cache_key = project or ""
     now_mono = _time_mod.monotonic()
 
@@ -86,7 +88,7 @@ def welcome(session_id: Optional[str] = None, project: Optional[str] = None) -> 
             _batch_rows = db._conn.execute(
                 f"""SELECT node_id, content, metadata, created_at,
                           access_count, last_accessed, ttl_seconds, event_type
-                   FROM memories WHERE event_type IN ({_placeholders})
+                   FROM memories WHERE event_type IN ({_placeholders}) AND {_ACTIVE_STATUS_SQL}
                    AND (entity_id = ? OR entity_id IS NULL)
                    ORDER BY event_type, created_at DESC""",
                 (*_welcome_types, _entity_id),
@@ -95,7 +97,7 @@ def welcome(session_id: Optional[str] = None, project: Optional[str] = None) -> 
             _batch_rows = db._conn.execute(
                 f"""SELECT node_id, content, metadata, created_at,
                           access_count, last_accessed, ttl_seconds, event_type
-                   FROM memories WHERE event_type IN ({_placeholders})
+                   FROM memories WHERE event_type IN ({_placeholders}) AND {_ACTIVE_STATUS_SQL}
                    ORDER BY event_type, created_at DESC""",
                 _welcome_types,
             ).fetchall()

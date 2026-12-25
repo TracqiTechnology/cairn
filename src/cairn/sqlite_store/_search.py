@@ -804,7 +804,7 @@ class SearchMixin:
     def find_similar(self, embedding: List[float], limit: int = 10) -> List[MemoryResult]:
         """Find semantically similar memories by embedding.
 
-        Filters out expired and superseded memories automatically.
+        Filters out expired, superseded and archived memories automatically.
 
         Holds ``self._lock`` for the duration (issue #58): from a background
         thread (e.g. bridge's auto-relate worker), reading via ``self._conn``
@@ -824,7 +824,7 @@ class SearchMixin:
                 for row in self._conn.execute(
                     f"""SELECT id, node_id, content, metadata, created_at,
                                access_count, last_accessed, ttl_seconds
-                        FROM memories WHERE id IN ({_ph})""",
+                        FROM memories WHERE id IN ({_ph}) AND {_ACTIVE_STATUS_SQL}""",
                     [rid for rid, _ in vec_results],
                 ).fetchall():
                     row_map[row[0]] = row[1:]
@@ -857,7 +857,7 @@ class SearchMixin:
             f"""SELECT node_id, content, metadata, created_at,
                       access_count, last_accessed, ttl_seconds
                FROM memories
-               WHERE created_at >= ?{scope_sql}
+               WHERE created_at >= ? AND {_ACTIVE_STATUS_SQL}{scope_sql}
                ORDER BY created_at DESC""",
             (cutoff, *scope_params),
         ).fetchall()
