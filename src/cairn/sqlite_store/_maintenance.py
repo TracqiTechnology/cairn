@@ -554,7 +554,7 @@ class MaintenanceMixin:
             """SELECT m.id, m.node_id, m.content
                FROM memories m
                LEFT JOIN memory_embeddings v ON m.id = v.memory_id
-               WHERE v.memory_id IS NULL
+               WHERE v.memory_id IS NULL AND (m.status IS NULL OR m.status != 'archived')
                LIMIT ?""",
             (batch_size,),
         ).fetchall()
@@ -598,7 +598,7 @@ class MaintenanceMixin:
         remaining = self._conn.execute(
             """SELECT COUNT(*) FROM memories m
                LEFT JOIN memory_embeddings v ON m.id = v.memory_id
-               WHERE v.memory_id IS NULL""",
+               WHERE v.memory_id IS NULL AND (m.status IS NULL OR m.status != 'archived')""",
         ).fetchone()[0]
 
         return {
@@ -1244,14 +1244,14 @@ class MaintenanceMixin:
         """Export all memories to a JSON file."""
         rows = self._conn.execute(
             """SELECT node_id, content, metadata, created_at,
-                      access_count, last_accessed, ttl_seconds
+                      access_count, last_accessed, ttl_seconds, status
                FROM memories ORDER BY created_at"""
         ).fetchall()
 
         nodes = []
         sessions = set()
         for row in rows:
-            result = self._row_to_result(row)
+            result = self._row_to_result(row[:7])
             nodes.append(
                 {
                     "id": result.id,
@@ -1261,6 +1261,7 @@ class MaintenanceMixin:
                     "access_count": result.access_count,
                     "last_accessed": result.last_accessed.isoformat() if result.last_accessed else None,
                     "ttl_seconds": result.ttl_seconds,
+                    "status": row[7],
                 }
             )
             sid = result.metadata.get("session_id")
@@ -1371,6 +1372,7 @@ class MaintenanceMixin:
                         session_id=node_data.get("metadata", {}).get("session_id"),
                         metadata=node_data.get("metadata"),
                         ttl_seconds=node_data.get("ttl_seconds"),
+                        status=node_data.get("status"),
                         skip_inference=True,
                     )
                     imported += 1

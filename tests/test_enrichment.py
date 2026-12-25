@@ -62,6 +62,15 @@ class TestGenerateAnticipatedQueries:
 
 
 class TestEnrichPending:
+    def test_an_archived_memory_is_not_enriched(self, store):
+        node = store.store(content=GARDEN_MEMORY, metadata={"event_type": "user_preference"})
+        store._conn.execute("UPDATE memories SET status = 'archived' WHERE node_id = ?", (node,))
+        store._conn.commit()
+        _age_all(store, 2)
+        with patch("cairn.enrichment.llm_complete", return_value=json.dumps(GARDEN_QUERIES)) as llm:
+            assert enrich_pending(store)["updated"] == 0
+        llm.assert_not_called()
+
     def test_no_llm_bails_early_and_writes_nothing(self, store):
         for i in range(5):
             store.store(
