@@ -105,10 +105,14 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   startup because an earlier model needed 2 GB. With the current one, the 122
   frozen probes score MRR 0.87 with reranking and 0.67 without. A rerank
   in the daemon stops after `CAIRN_CE_BUDGET_MS` (1500); that query and those
-  of the next 30 seconds answer in the order before reranking, so an overloaded
+  of the next 30 seconds are ranked by similarity, so an overloaded
   machine does not add the limit to every query. The weekly evaluation has no
   limit. ONNX threads no longer busy-wait, which halved the time of a rerank on
   a loaded machine.
+- **Ranking without reranker scores uses similarity.** With the cross-encoder
+  disabled, missing or out of time, results kept their fused channel order.
+  They are now ordered by query cosine and prior, as in the reranked order: MRR
+  0.79 on the frozen probes, up from 0.64.
 - **One session's query no longer blocks the others.** Tool handlers ran on the
   daemon's event loop, so a query held up every other call, `/health` included.
   They now run in worker threads: `cairn_query` calls side by side, every other

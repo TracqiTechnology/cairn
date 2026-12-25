@@ -58,7 +58,7 @@ Adds a managed block between `<!-- Cairn:BEGIN -->` and `<!-- Cairn:END -->` mar
 |----------|---------|-------------|
 | `CAIRN_HOME` | `~/.cairn` | Override the storage directory for database, profile, secrets, and logs |
 | `CAIRN_IDLE_TIMEOUT` | `3600` | MCP server idle timeout in seconds. Server auto-shuts down after this period of inactivity |
-| `CAIRN_CE_BUDGET_MS` | none (`1500` in the HTTP daemon) | Longest one query may spend reranking. When it runs out, that query and those of the next 30 seconds return results in their order before reranking |
+| `CAIRN_CE_BUDGET_MS` | none (`1500` in the HTTP daemon) | Longest one query may spend reranking. When it runs out, that query and those of the next 30 seconds are ranked by similarity instead |
 | `NO_COLOR` | (unset) | When set, disables Rich formatting in CLI output |
 
 === "Set temporarily"
