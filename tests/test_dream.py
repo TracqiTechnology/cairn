@@ -462,6 +462,8 @@ def test_a_memory_can_be_kept_by_name(two_reviews):
     path, ids, reports = two_reviews
     plan = D.plan_archive(path, reports, keep=[ids["record"]])
     assert ([e["id"] for e in plan["archive"]], plan["left"]) == ([ids["elsewhere"]], {"named with --keep": 1})
+    with pytest.raises(ValueError, match="mem-typo"):  # else the memory meant is archived
+        D.plan_archive(path, reports, keep=["mem-typo"])
 
 
 def test_an_archive_that_fails_changes_nothing(two_reviews, store, monkeypatch):
