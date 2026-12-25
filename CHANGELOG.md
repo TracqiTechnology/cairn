@@ -23,6 +23,12 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   archives what two reviews both call a record, unless the memory changed
   since, is a ruling, or is named with `--keep`. `cairn dream --undo RUN` makes
   a run's memories active again. Nothing is deleted.
+- **Shortening with undo.** `cairn dream --shorten A.json B.json --out PLAN`
+  has the LLM put together, for each memory two reviews both call mixed, what
+  either of them kept. A text that adds a name or number, drops one a review
+  kept, or saves less than a third is refused. `--shorten PLAN --apply` stores
+  the texts of that file. A memory keeps its id, date and edges, its original
+  stays in the store as an archived memory, and `--undo` puts it back.
 - **What to store: why, not how.** The server instructions, `cairn_store` and
   the CLAUDE.md block ask for why something was done, why it was done that way
   and the lessons learned. The repo, git history and PRs carry how.
@@ -119,6 +125,8 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   and PRs can't tell a later agent.
 
 ### Fixed
+- **Enrichment asked the LLM about archived memories**, and wrote its queries
+  to a memory whose text had changed while it waited.
 - **Archived memories stayed visible in five places.** The session welcome,
   the timeline, context items by type, `query_by_type` and `find_similar`
   checked only for superseded rows, or for none.

@@ -444,6 +444,8 @@ def _query_by_ids(ids: Any) -> dict:
         body = [head, node.content]
         if meta.get("paths"):
             body.append("Paths: " + ", ".join(meta["paths"]))
+        if meta.get("original"):
+            body.append(f"Shortened; the original is `{meta['original']}`.")
         parts.append("\n".join(body))
     return mcp_response("\n\n".join(parts))
 

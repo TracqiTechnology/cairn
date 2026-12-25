@@ -104,6 +104,17 @@ cairn dream --undo dream-20261225T170000-1a2b  # makes that run's memories activ
 
 An archived memory leaves every search and surfacing path; a running daemon may answer a repeated query from its cache for up to five minutes. It stays in the store with its embedding and edges, and `cairn_query` with its id still returns it. The run is noted in the memory's metadata, so undo does not depend on `forgetting_log`, which is pruned after 90 days. A ruling is never archived, and neither is a memory that changed after the reviews.
 
+A memory that both reviews call mixed holds a reason or lesson inside a record of the work. It can be cut down to that part:
+
+```
+cairn dream --shorten 1.json 2.json --out plan.json   # asks the LLM and prints each short text
+cairn dream --shorten plan.json --apply               # stores the texts in that file, names the run
+```
+
+The LLM sees the original and what each review kept, and writes one text with every point of both. The text is refused when it adds a name or number the original does not have, drops one that a review kept, or saves less than a third; that memory then stays as it is. You can edit the plan or leave memories out with `--keep` before you apply it.
+
+The memory keeps its id, date, scope and edges, so whatever cites it still finds it. Its original goes into the store beside it as an archived memory, named in `metadata.original`, and `--undo` puts it back unless the text was edited since. Its search terms and queries are made again from the short text. A memory is shortened once: each round would lose a little more.
+
 ---
 
 ## Embedding System

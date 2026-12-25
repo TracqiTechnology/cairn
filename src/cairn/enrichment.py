@@ -98,6 +98,12 @@ def generate_anticipated_queries(content: str, event_type: str = "") -> List[str
     return queries[:MAX_QUERIES]
 
 
+def doc2query_entry(queries: List[str], at: datetime) -> Dict[str, Any]:
+    """What a memory's ``metadata.doc2query`` says about its queries."""
+    return {"queries": queries, "at": at.isoformat(),
+            "provider": os.environ.get("CAIRN_LLM_PROVIDER", "anthropic")}
+
+
 def enrich_pending(store, limit: int = 50, min_age_hours: float = MIN_AGE_HOURS) -> Dict[str, Any]:
     """Enrich up to ``limit`` un-enriched knowledge memories.
 
@@ -116,6 +122,7 @@ def enrich_pending(store, limit: int = 50, min_age_hours: float = MIN_AGE_HOURS)
             WHERE event_type IN ({placeholders})
               AND length(content) >= ?
               AND (metadata IS NULL OR metadata NOT LIKE '%"doc2query"%')
+              AND (status IS NULL OR status != 'archived')
             ORDER BY id DESC LIMIT ?""",
         (*ENRICH_ELIGIBLE_TYPES, MIN_CONTENT_CHARS, limit),
     ).fetchall()
@@ -157,11 +164,7 @@ def enrich_pending(store, limit: int = 50, min_age_hours: float = MIN_AGE_HOURS)
                 }
             continue
 
-        doc2query = {
-            "queries": queries,
-            "at": now.isoformat(),
-            "provider": os.environ.get("CAIRN_LLM_PROVIDER", "anthropic"),
-        }
+        doc2query = doc2query_entry(queries, now)
         query_text = " ".join(queries)
         new_kw = f"{old_kw} {query_text}".strip() if old_kw else query_text
 
@@ -179,11 +182,14 @@ def enrich_pending(store, limit: int = 50, min_age_hours: float = MIN_AGE_HOURS)
             # FTS sync is trigger-maintained: memories_au fires on
             # extracted_keywords updates (schema v16). Only the one key is set:
             # the row was read before the LLM call and may have changed since.
-            store._conn.execute(
+            # Queries for a text it no longer has are dropped.
+            if not store._conn.execute(
                 "UPDATE memories SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, "
-                "'$.doc2query', json(?)), extracted_keywords = ? WHERE id = ?",
-                (json.dumps(doc2query), new_kw, row_id),
-            )
+                "'$.doc2query', json(?)), extracted_keywords = ? WHERE id = ? AND content = ?",
+                (json.dumps(doc2query), new_kw, row_id, content),
+            ).rowcount:
+                store._commit()
+                continue
             if embedding:
                 store._conn.execute("DELETE FROM memories_vec WHERE rowid = ?", (row_id,))
                 store._conn.execute(

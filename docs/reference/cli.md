@@ -22,7 +22,7 @@ Every command is run as `cairn <command>`. The parser is in `src/cairn/cli.py`; 
 | [`compile`](#cairn-compile) | Write a project's durable memories to .claude/cairn-rules.md (dry run by default) |
 | [`consolidate`](#cairn-consolidate) | Deduplicate, prune, and optimize memory |
 | [`rollup`](#cairn-rollup) | Synthesize aging episodic memories into durable project_history (LLM) |
-| [`dream`](#cairn-dream) | Review the knowledge memories with the LLM, archive what two reviews call a mere record, or undo that |
+| [`dream`](#cairn-dream) | Review the knowledge memories with the LLM, archive or shorten what two reviews agree on, or undo that |
 | [`link`](#cairn-link) | Discover and link related memories (vector-similarity edges) |
 | [`gc`](#cairn-gc) | Storage GC: re-embed hash-tainted rows, drain dead queues, VACUUM |
 | [`backup`](#cairn-backup) | Back up cairn.db to ~/.cairn/backups/ (keeps last 5) |
@@ -247,10 +247,10 @@ cairn rollup [-h] [--min-age-days MIN_AGE_DAYS] [--max-windows MAX_WINDOWS] [--d
 
 ### `cairn dream`
 
-Review the knowledge memories with the LLM, archive what two reviews call a mere record, or undo that
+Review the knowledge memories with the LLM, archive or shorten what two reviews agree on, or undo that
 
 ```
-cairn dream [-h] [--project PROJECT] [--only ID [ID ...]] [--max-groups MAX_GROUPS] [--out OUT] [--archive REPORT REPORT | --undo RUN] [--apply] [--keep ID [ID ...]]
+cairn dream [-h] [--project PROJECT] [--only ID [ID ...]] [--max-groups MAX_GROUPS] [--out OUT] [--archive REPORT REPORT | --shorten FILE [FILE ...] | --undo RUN] [--apply] [--keep ID [ID ...]]
 ```
 
 | Argument | Description |
@@ -258,11 +258,12 @@ cairn dream [-h] [--project PROJECT] [--only ID [ID ...]] [--max-groups MAX_GROU
 | `--project` `PROJECT` | Review one project's memories (default: all) |
 | `--only` `ID` | Review only the groups that hold these memory ids; with --undo, restore only these |
 | `--max-groups` `MAX_GROUPS` | Stop after N groups, one LLM call each (default: all) |
-| `--out` `OUT` | Also write the full report to this JSON file |
+| `--out` `OUT` | Also write the full report to this JSON file; with --shorten, the plan |
 | `--archive` `REPORT REPORT` | List the memories that both of these reports (--out) call a record |
-| `--undo` `RUN` | Make the memories an --archive run hid active again |
-| `--apply` | With --archive: archive them. Nothing is deleted |
-| `--keep` `ID` | With --archive: leave these memories alone |
+| `--shorten` `FILE` | Two reports: write to --out the short text of each memory both call mixed. One such plan and --apply: store it |
+| `--undo` `RUN` | Take back what an --archive or --shorten run did |
+| `--apply` | With --archive or --shorten: change the store. No text is lost |
+| `--keep` `ID` | With --archive or --shorten: leave these memories alone |
 
 ### `cairn link`
 

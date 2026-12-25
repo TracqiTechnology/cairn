@@ -629,3 +629,301 @@ def test_the_command_refuses_a_file_that_is_no_report(command, tmp_path, content
         run("--archive", bad, bad, "--apply")
     assert stop.value.code not in (0, None)
     assert everything(path) == before
+
+
+# -- shortening what two reviews call mixed, and undoing it --------------------------------
+
+LESSON = "fetch_app_store_version_phased_release raises 'No data' when a version has no phased release, so check for one first."
+SUMMARY = "Check that a version has a phased release before fetching it."
+
+
+def short(text=LESSON, summary=SUMMARY):
+    return json.dumps({"text": text, "summary": summary})
+
+
+def mixed_reviews(*memories, lessons=("Check for a phased release first.", LESSON)):
+    out = []
+    for at, lesson in zip("12", lessons):
+        out.append(review(at, *((i, "mixed", t) for i, t in memories)))
+        for entry in out[-1]["verdicts"]:
+            entry["lesson"] = lesson
+    return out
+
+
+@pytest.fixture
+def says(monkeypatch):
+    """Script the LLM's answers, the last one for good. Returns the prompts it got."""
+    prompts = []
+
+    def script(*answers):
+        def fake(prompt, system, **kw):
+            prompts.append(json.loads(prompt))
+            return answers[min(len(prompts), len(answers)) - 1]
+        monkeypatch.setattr(D, "llm_complete", fake)
+        return prompts
+    return script
+
+
+def test_a_short_text_is_planned_from_both_reviews_and_changes_nothing(seeded, says):
+    path, ids = seeded
+    prompts = says(short())
+    before = everything(path)
+    plan = D.plan_shorten(path, mixed_reviews((ids["elsewhere"], MIXED)))
+    assert prompts == [{"memory": MIXED, "drafts": ["Check for a phased release first.", LESSON]}]
+    (entry,) = plan["shorten"]
+    assert (entry["id"], entry["text"], entry["short"], entry["summary"]) == (ids["elsewhere"], MIXED, LESSON, SUMMARY)
+    assert (plan["status"], plan["left"]) == ("ok", {})
+    assert everything(path) == before
+
+
+@pytest.mark.parametrize("raw,problem", [
+    ("I cannot do that.", "the answer cannot be used"),
+    ('["text"]', "the answer cannot be used"),
+    ('{"text": 3}', "the answer cannot be used"),
+    (short(text="  "), "the answer cannot be used"),
+    (short(text=LESSON + " Error 409."), "the short text adds a fact"),
+    (short(text="Check first."), "the short text drops a fact of a review"),
+    (short(text=MIXED), "the short text saves too little"),
+])
+def test_a_short_text_that_breaks_a_rule_is_refused(raw, problem):
+    assert D.check_short(MIXED, ["Check first.", LESSON], raw) == (problem, {})
+
+
+@pytest.mark.parametrize("summary", [None, 7, "", "See build 5.83.1.", "Check it first. " * 20])
+def test_a_summary_that_breaks_a_rule_is_taken_from_the_short_text(summary):
+    problem, got = D.check_short(MIXED, [LESSON], short(summary=summary))
+    assert (problem, got) == ("", {"short": LESSON, "summary": LESSON})
+
+
+def test_a_refused_text_is_asked_for_once_more(seeded, says):
+    path, ids = seeded
+    reports = mixed_reviews((ids["elsewhere"], MIXED))
+    prompts = says("sorry", short())
+    assert len(D.plan_shorten(path, reports)["shorten"]) == 1
+    assert len(prompts) == 2
+    prompts = says("sorry")
+    assert D.plan_shorten(path, reports)["left"] == {"the answer cannot be used": 1}
+    assert len(prompts) == 4
+
+
+def test_a_provider_that_is_down_stops_the_plan(seeded, says):
+    path, ids = seeded
+    says("")
+    plan = D.plan_shorten(path, mixed_reviews((ids["elsewhere"], MIXED)))
+    assert (plan["status"], plan["shorten"], plan["left"]) == ("no_llm", [], {"no answer": 1})
+
+
+def test_only_what_both_reviews_call_mixed_is_shortened(seeded, says):
+    path, ids = seeded
+    says(short())
+    first, second = mixed_reviews((ids["elsewhere"], MIXED), (ids["ruling"], RULING), (ids["record"], RECORD))
+    second["verdicts"][2]["verdict"] = "lasting"
+    plan = D.plan_shorten(path, [first, second])
+    assert [e["id"] for e in plan["shorten"]] == [ids["elsewhere"]]
+    assert plan["left"] == {"a ruling": 1, "only one review would shorten it": 1}
+
+
+def planned(node_id, text=MIXED, **kw):
+    return {"id": node_id, "type": "decision", "text": text, "short": LESSON, "summary": SUMMARY, **kw}
+
+
+@pytest.fixture
+def detailed(store):
+    """A memory with everything the store and its jobs derive from the text."""
+    from cairn import enrichment
+    node = store.store(content=MIXED, metadata={
+        "event_type": "decision", "project": "mxt", "entity_id": "mxt", "summary": "PR #1096 merged.",
+        "observation": "PR #1096 merged after three attempts", "paths": ["fastlane/Fastfile"], "tags": ["ci"]},
+        skip_inference=True)
+    other = store.store(content=RECORD, metadata={"event_type": "decision", "project": "mxt"}, skip_inference=True)
+    store.add_edge(other, node, edge_type="related")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(enrichment, "llm_complete", lambda *a, **kw: '["which build went out after the third attempt"]')
+        assert enrichment.enrich_pending(store, min_age_hours=0)["updated"] == 2
+    return store._conn.execute("PRAGMA database_list").fetchone()[2], node
+
+
+def state(path, node_id):
+    """All of a memory's row but its metadata's order, and both of its vectors."""
+    from cairn.sqlite_store import SQLiteStore
+    conn = SQLiteStore(path)._conn
+    conn.row_factory = None
+    cur = conn.execute("SELECT * FROM memories WHERE node_id = ?", (node_id,))
+    got = dict(zip([c[0] for c in cur.description], cur.fetchone()))
+    got["metadata"] = json.loads(got["metadata"])
+    for table, key in (("memory_embeddings", "memory_id"), ("memories_vec", "rowid")):
+        blob, = conn.execute(f"SELECT embedding FROM {table} WHERE {key} = ?", (got["id"],)).fetchone()
+        got[table] = np.frombuffer(blob, dtype=np.float32).round(4).tolist()
+    return got
+
+
+def test_a_shortened_memory_is_the_same_memory_with_the_short_text(detailed, store):
+    path, node = detailed
+    before = state(path, node)
+    run, count = D.shorten(store, [planned(node)])
+    after = state(path, node)
+    assert (count, after["content"], after["metadata"]["summary"]) == (1, LESSON, SUMMARY)
+    # What told of the old text is gone; the rest is untouched.
+    assert not {"observation", "doc2query"} & after["metadata"].keys()
+    assert "attempt" not in after["extracted_keywords"]
+    changed = {k for k in before if before[k] != after[k]}
+    assert changed == {"content", "content_hash", "canonical_hash", "metadata", "extracted_keywords",
+                       "memory_embeddings", "memories_vec"}
+    assert {k: after["metadata"][k] for k in ("project", "entity_id", "paths", "tags")} == {
+        "project": "mxt", "entity_id": "mxt", "paths": ["fastlane/Fastfile"], "tags": ["ci"]}
+    assert store._conn.execute("SELECT COUNT(*) FROM edges WHERE target_id = ?", (node,)).fetchone()[0] == 1
+
+
+def test_the_original_stays_in_the_store_but_not_in_search(detailed, store):
+    path, node = detailed
+    D.shorten(store, [planned(node)])
+    original = row(path, node)[1]["original"]
+    assert store.get_node(original).content == MIXED
+    assert row(path, original)[0] == "archived"
+    found = [r.id for r in store.query("build 5.83.1 attached after three attempts", limit=10)]
+    assert original not in found
+    assert node in [r.id for r in store.query("No data when there is no phased release", limit=10)]
+
+
+def test_a_short_text_comes_with_its_queries(detailed, store, says, monkeypatch):
+    from cairn import enrichment
+    path, node = detailed
+    says(short())
+    monkeypatch.setattr(enrichment, "llm_complete", lambda prompt, *a, **kw: '["app store rollout error"]')
+    plan = D.plan_shorten(path, mixed_reviews((node, MIXED)))
+    assert plan["shorten"][0]["queries"] == ["app store rollout error"]
+    D.shorten(store, plan["shorten"])
+    after = state(path, node)
+    assert after["metadata"]["doc2query"]["queries"] == ["app store rollout error"]
+    assert "app store rollout error" in after["extracted_keywords"]
+    assert after["memories_vec"] != after["memory_embeddings"]  # the index knows the queries
+    assert enrichment.enrich_pending(store, min_age_hours=0)["updated"] == 0
+
+
+@pytest.mark.parametrize("queries", [[], ["app store rollout error"]])
+def test_undo_gives_a_shortened_memory_its_text_back(detailed, store, queries):
+    path, node = detailed
+    before, rows = state(path, node), len(everything(path)["memories"])
+    run, _ = D.shorten(store, [planned(node, queries=queries)])
+    assert D.archive_runs(path) == {run: 1}
+    assert D.undo(store, run, only=["mem-other"]) == 0
+    assert D.undo(store, run, only=[node]) == 1  # by the id the user knows
+    assert state(path, node) == before
+    assert (len(everything(path)["memories"]), D.archive_runs(path)) == (rows, {})
+    assert D.undo(store, run) == 0
+
+
+def test_undo_leaves_a_text_that_was_edited_since(detailed, store):
+    path, node = detailed
+    run, _ = D.shorten(store, [planned(node)])
+    store.update_node(node, content=LESSON + " Fixed upstream in January.")
+    before = everything(path)
+    assert D.undo(store, run) == 0
+    assert everything(path) == before
+    assert D.archive_runs(path) == {run: 1}
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE memories SET content = content || ' Never retry it.' WHERE node_id = ?",
+    "UPDATE memories SET status = 'superseded' WHERE node_id = ?",
+    "UPDATE memories SET event_type = 'lesson_learned' WHERE node_id = ?"])
+def test_a_memory_that_changed_since_the_plan_is_not_shortened(detailed, store, change):
+    path, node = detailed
+    store._conn.execute(change, (node,))
+    store._conn.commit()
+    before = everything(path)
+    assert D.shorten(store, [planned(node)])[1] == 0
+    assert everything(path) == before
+
+
+def test_a_ruling_is_not_shortened_whatever_the_plan_says(seeded, store):
+    path, ids = seeded
+    before = everything(path)
+    entry = planned(ids["ruling"], text=RULING, short="Each suite runs one time.")
+    assert D.shorten(store, [entry])[1] == 0
+    assert everything(path) == before
+
+
+def test_a_memory_is_shortened_once(detailed, store, says):
+    path, node = detailed
+    D.shorten(store, [planned(node)])
+    says(short(text="Check for a phased release first."))
+    plan = D.plan_shorten(path, mixed_reviews((node, LESSON), lessons=("Check first.", "Check first.")))
+    assert (plan["shorten"], plan["left"]) == ([], {"shortened before": 1})
+
+
+def test_shortening_that_fails_changes_nothing(detailed, store, monkeypatch):
+    path, node = detailed
+    before = everything(path)
+    from cairn import embedding
+    with monkeypatch.context() as mp:
+        mp.setattr(embedding, "is_embedding_degraded", lambda: True)
+        with pytest.raises(RuntimeError, match="embedding model"):
+            D.shorten(store, [planned(node)])
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "_log_forgetting", lambda *a, **kw: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            D.shorten(store, [planned(node)])
+    assert everything(path) == before
+
+
+def test_queries_for_a_text_that_was_shortened_meanwhile_are_dropped(store, monkeypatch):
+    from cairn import enrichment
+    node = store.store(content=MIXED, metadata={"event_type": "decision", "project": "mxt"}, skip_inference=True)
+    path = store._conn.execute("PRAGMA database_list").fetchone()[2]
+
+    def shortened_meanwhile(prompt, *args, **kw):
+        assert D.shorten(store, [planned(node)])[1] == 1
+        return '["which build went out"]'
+
+    monkeypatch.setattr(enrichment, "llm_complete", shortened_meanwhile)
+    assert enrichment.enrich_pending(store, min_age_hours=0)["updated"] == 0
+    asked = []
+    monkeypatch.setattr(enrichment, "llm_complete", lambda prompt, *a, **kw: asked.append(prompt) or '["phased release missing"]')
+    assert enrichment.enrich_pending(store, min_age_hours=0)["updated"] == 1  # and not the archived original
+    assert len(asked) == 1 and LESSON in asked[0]
+    assert row(path, node)[1]["doc2query"]["queries"] == ["phased release missing"]
+
+
+def test_the_command_plans_applies_and_undoes_shortening(command, says, tmp_path):
+    run, path, ids = command
+    says(short())
+    files = [tmp_path / "1.json", tmp_path / "2.json"]
+    for file, report in zip(files, mixed_reviews((ids["elsewhere"], MIXED))):
+        file.write_text(json.dumps(report))
+    plan = tmp_path / "plan.json"
+    before = everything(path)["memories"]
+
+    printed = run("--shorten", *files, "--out", plan)
+    assert ids["elsewhere"] in printed and LESSON in printed and "Would shorten 1 " in printed
+    assert everything(path)["memories"] == before
+    assert "Nothing to shorten" in run("--shorten", plan, "--keep", ids["elsewhere"], "--apply")
+
+    printed = run("--shorten", plan, "--apply")
+    name, = D.archive_runs(path)
+    assert "Shortened 1 of 1 " in printed and f"cairn dream --undo {name}" in printed
+    with sqlite3.connect(path) as conn:
+        text = "SELECT content FROM memories WHERE node_id = ?"
+        assert conn.execute(text, (ids["elsewhere"],)).fetchone() == (LESSON,)
+        assert "Restored 1 of 1 " in run("--undo", name)
+        assert conn.execute(text, (ids["elsewhere"],)).fetchone() == (MIXED,)
+
+
+@pytest.mark.parametrize("args,says_why", [
+    (["R", "R", "--apply"], "--apply takes the plan"),
+    (["R", "R"], "--out PLAN"),
+    (["P"], "--out PLAN"),
+    (["R", "--apply"], "not a plan"),
+    (["P", "--apply", "--keep", "mem-typo"], "mem-typo"),
+    (["P", "--apply", "--project", "mxt"], "--project"),
+    (["P", "--apply", "--out", "x.json"], "--out"),
+])
+def test_the_command_refuses_a_shortening_it_cannot_do(command, tmp_path, args, says_why):
+    run, path, ids = command
+    (tmp_path / "R").write_text(json.dumps(review("1", (ids["elsewhere"], "mixed", MIXED))))
+    (tmp_path / "P").write_text(json.dumps({"shorten": [planned(ids["elsewhere"])]}))
+    before = everything(path)
+    with pytest.raises(SystemExit) as stop:
+        run("--shorten", *(tmp_path / a if a in "RP" else a for a in args))
+    assert says_why in str(stop.value)
+    assert everything(path) == before

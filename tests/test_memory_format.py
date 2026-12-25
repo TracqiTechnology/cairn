@@ -101,6 +101,17 @@ def test_query_by_id_prefix_returns_the_full_text():
     nid = re.search(r"mem-[0-9a-f]+", _text(resp)).group(0)
     out = _text(asyncio.run(handle_cairn_query({"ids": [nid[:12]]})))
     assert LONG.strip() in out
+    assert "original" not in out
+
+
+@pytest.mark.usefixtures("_reset_bridge")
+def test_a_shortened_memory_names_its_original():
+    from cairn.bridge import _get_store
+    from cairn.server.handlers import handle_cairn_query
+
+    nid = _get_store().store(content=LONG, metadata={"event_type": "decision", "original": "mem-0123456789ab"},
+                             skip_inference=True)
+    assert "the original is `mem-0123456789ab`" in _text(asyncio.run(handle_cairn_query({"ids": [nid]})))
 
 
 def test_packet_renders_the_summary(store):
