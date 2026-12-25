@@ -21,6 +21,10 @@
         <key>PYTHONPATH</key>
         <string>__PYTHONPATH__</string>
     </dict>
+    <!-- Agents wait on this process. Without a type, launchd throttles its disk
+         reads, and on a busy disk loading a model then stalls every session. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>KeepAlive</key>
     <true/>
     <key>RunAtLoad</key>
