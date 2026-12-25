@@ -157,7 +157,7 @@ def enrich_pending(store, limit: int = 50, min_age_hours: float = MIN_AGE_HOURS)
                 }
             continue
 
-        meta["doc2query"] = {
+        doc2query = {
             "queries": queries,
             "at": now.isoformat(),
             "provider": os.environ.get("CAIRN_LLM_PROVIDER", "anthropic"),
@@ -177,10 +177,12 @@ def enrich_pending(store, limit: int = 50, min_age_hours: float = MIN_AGE_HOURS)
 
         with store._lock:
             # FTS sync is trigger-maintained: memories_au fires on
-            # extracted_keywords updates (schema v16).
+            # extracted_keywords updates (schema v16). Only the one key is set:
+            # the row was read before the LLM call and may have changed since.
             store._conn.execute(
-                "UPDATE memories SET metadata = ?, extracted_keywords = ? WHERE id = ?",
-                (json.dumps(meta), new_kw, row_id),
+                "UPDATE memories SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, "
+                "'$.doc2query', json(?)), extracted_keywords = ? WHERE id = ?",
+                (json.dumps(doc2query), new_kw, row_id),
             )
             if embedding:
                 store._conn.execute("DELETE FROM memories_vec WHERE rowid = ?", (row_id,))

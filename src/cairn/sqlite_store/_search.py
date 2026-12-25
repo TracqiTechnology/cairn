@@ -593,7 +593,7 @@ class SearchMixin:
                             f"""SELECT id, node_id, content, metadata, created_at,
                                        access_count, last_accessed, ttl_seconds
                                 FROM memories
-                                WHERE id IN ({_ph}) AND event_type = ?""",
+                                WHERE id IN ({_ph}) AND event_type = ? AND {_ACTIVE_STATUS_SQL}""",
                             [rid for rid, _ in _cand] + [event_type],
                         ).fetchall():
                             row_map[row[0]] = row[1:]
@@ -628,7 +628,7 @@ class SearchMixin:
         rows = self._conn.execute(
             f"""SELECT node_id, content, metadata, created_at,
                        access_count, last_accessed, ttl_seconds
-                FROM memories WHERE event_type = ? AND ({conditions})
+                FROM memories WHERE event_type = ? AND {_ACTIVE_STATUS_SQL} AND ({conditions})
                 ORDER BY created_at DESC LIMIT ?""",
             params,
         ).fetchall()

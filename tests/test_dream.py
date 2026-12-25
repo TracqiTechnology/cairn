@@ -350,7 +350,7 @@ def test_times_in_different_formats_compare_as_times():
 
 def review(at, *entries):
     """A report as ``cairn dream --out`` writes it: (id, verdict, text) per memory."""
-    return {"at": at, "verdicts": [{"id": i, "verdict": v, "text": t} for i, v, t in entries]}
+    return {"at": at, "verdicts": [{"id": i, "type": "decision", "verdict": v, "text": t} for i, v, t in entries]}
 
 
 def row(path, node_id):
@@ -429,6 +429,7 @@ def test_the_same_review_twice_or_another_file_is_refused(seeded, reports):
     "UPDATE memories SET content = content || ' Revert it if the queue stalls.' WHERE node_id = ?",
     "UPDATE memories SET status = 'superseded' WHERE node_id = ?",
     "UPDATE memories SET event_type = 'checkpoint' WHERE node_id = ?",
+    "UPDATE memories SET event_type = 'lesson_learned' WHERE node_id = ?",
     "DELETE FROM memories WHERE node_id = ?"])
 @pytest.mark.parametrize("when", ["before the plan", "after the plan"])
 def test_a_memory_that_changed_since_the_review_is_left_alone(two_reviews, store, change, when):
@@ -478,6 +479,29 @@ def test_an_archive_that_fails_changes_nothing(two_reviews, store, monkeypatch):
     with pytest.raises(RuntimeError):
         D.archive(store, plan["archive"])
     assert everything(path) == before
+
+
+def test_undo_finds_a_memory_that_a_job_rewrote_meanwhile(store, monkeypatch):
+    """The enrich job reads a row, asks the LLM, then writes: an archive may fall between."""
+    from cairn import enrichment
+    text = RECORD + " Rollout went to the web app first, then to iOS and Android a day later."
+    node = store.store(content=text, metadata={"event_type": "decision", "project": "p"}, skip_inference=True)
+    path = store._conn.execute("PRAGMA database_list").fetchone()[2]
+    runs = []
+
+    def archived_meanwhile(prompt, *args, **kw):
+        plan = D.plan_archive(path, [review(at, (node, "record", text)) for at in "12"])
+        runs.append(D.archive(store, plan["archive"]))
+        return '["where did notifications ship first"]'
+
+    monkeypatch.setattr(enrichment, "llm_complete", archived_meanwhile)
+    assert enrichment.enrich_pending(store, min_age_hours=0)["updated"] == 1
+    (run, count), = runs
+    assert count == 1
+    status, meta = row(path, node)
+    assert (status, meta["archived_by"], meta["doc2query"]["queries"]) == (
+        "archived", run, ["where did notifications ship first"])
+    assert D.undo(store, run) == 1
 
 
 def test_an_archived_memory_leaves_the_query_cache(two_reviews, store):
@@ -577,6 +601,19 @@ def test_the_command_names_the_runs_it_can_undo(command, tmp_path):
     with pytest.raises(SystemExit) as stop:
         run("--undo", "dream-typo")
     assert name in str(stop.value)
+
+
+@pytest.mark.parametrize("args", [
+    ["--only", "mem-1"], ["--project", "mxt"], ["--max-groups", "1"], ["--out", "x.json"]])
+def test_the_command_refuses_options_that_archiving_would_ignore(command, tmp_path, args):
+    run, path, ids = command
+    first, second = tmp_path / "1.json", tmp_path / "2.json"
+    run("--out", first), run("--out", second)
+    before = everything(path)
+    with pytest.raises(SystemExit) as stop:
+        run("--archive", first, second, "--apply", *args)
+    assert args[0] in str(stop.value)
+    assert everything(path) == before
 
 
 @pytest.mark.parametrize("content", ["not json", "[]", '{"verdicts": []}', None])

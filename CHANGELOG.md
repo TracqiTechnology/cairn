@@ -119,9 +119,12 @@ Fixes from an audit of a store that had run for four months (3,500 memories,
   and PRs can't tell a later agent.
 
 ### Fixed
-- **Archived memories stayed visible in four places.** The session welcome,
-  the timeline, context items by type and `find_similar` checked only for
-  superseded rows.
+- **Archived memories stayed visible in five places.** The session welcome,
+  the timeline, context items by type, `query_by_type` and `find_similar`
+  checked only for superseded rows, or for none.
+- **Background jobs overwrote metadata that changed meanwhile.** Enrichment and
+  the hash re-embed read a row, called a model, then wrote the whole metadata
+  back. They now set or clear only their own key.
 - **The HTTP daemon reranks again.** It had switched the cross-encoder off at
   startup because an earlier model needed 2 GB. With the current one, the 122
   frozen probes score MRR 0.87 with reranking and 0.67 without. A rerank

@@ -414,7 +414,7 @@ def _check_reports(reports: Sequence[Any]) -> None:
     for report in reports:
         entries = report.get("verdicts") if isinstance(report, dict) and report.get("at") else None
         if not isinstance(entries, list) or not all(
-                isinstance(e, dict) and {"id", "verdict", "text"} <= e.keys() for e in entries):
+                isinstance(e, dict) and {"id", "type", "verdict", "text"} <= e.keys() for e in entries):
             raise ValueError("not a report of `cairn dream --out`")
     if len({r["at"] for r in reports}) < 2:
         raise ValueError("two separate reviews are needed: one alone is wrong too often")
@@ -449,7 +449,7 @@ def plan_archive(db_path: str, reports: Sequence[Dict[str, Any]], keep: Iterable
             left["only one review calls it a record"] += 1
         elif node_id in kept:
             left["named with --keep"] += 1
-        elif memory is None or any(e["text"] != memory.content for e in entries):
+        elif memory is None or any((e["text"], e["type"]) != (memory.content, memory.event_type) for e in entries):
             left["changed since the review"] += 1
         elif is_ruling(memory, people):
             left["a ruling"] += 1

@@ -1337,6 +1337,10 @@ def cmd_dream(args):
         sys.exit(1)
     if (args.apply or args.keep) and not args.archive:
         sys.exit("--apply and --keep go with --archive")
+    for option, given in (("--project", args.project), ("--max-groups", args.max_groups), ("--out", args.out),
+                          ("--only", args.only if args.archive else None)):
+        if given is not None and (args.archive or args.undo):
+            sys.exit(f"{option} is for a review; it does not limit what is archived or restored")
     if args.archive:
         return _dream_archive(args, store)
     if args.undo:

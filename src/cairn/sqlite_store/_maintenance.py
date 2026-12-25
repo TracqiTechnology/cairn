@@ -630,23 +630,22 @@ class MaintenanceMixin:
             return result
 
         rows = self._conn.execute(
-            """SELECT id, node_id, content, metadata FROM memories
+            """SELECT id, node_id, content FROM memories
                WHERE json_extract(metadata, '$._embedding_backend') = 'hash'
                LIMIT ?""",
             (batch_size,),
         ).fetchall()
 
-        for rowid, node_id, content, meta_json in rows:
+        for rowid, node_id, content in rows:
             try:
                 emb = generate_embedding(content or "")
-                meta = json.loads(meta_json) if meta_json else {}
-                meta.pop("_embedding_backend", None)
                 with self._lock:
                     if emb:
                         self._embedding_upsert(rowid, _serialize_f32(emb))
+                    # Only the one key: the row may have changed since it was read.
                     self._conn.execute(
-                        "UPDATE memories SET metadata = ? WHERE id = ?",
-                        (json.dumps(meta), rowid),
+                        "UPDATE memories SET metadata = json_remove(metadata, '$._embedding_backend') WHERE id = ?",
+                        (rowid,),
                     )
                     self._commit()
                 result["reembedded"] += 1

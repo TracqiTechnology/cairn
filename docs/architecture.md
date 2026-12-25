@@ -102,7 +102,7 @@ cairn dream --archive 1.json 2.json --apply    # archives it, names the run
 cairn dream --undo dream-20261225T170000-1a2b  # makes that run's memories active again
 ```
 
-An archived memory leaves every search and surfacing path. It stays in the store with its embedding and edges, and `cairn_query` with its id still returns it. The run is noted in the memory's metadata, so undo does not depend on `forgetting_log`, which is pruned after 90 days. A ruling is never archived, and neither is a memory that changed after the reviews.
+An archived memory leaves every search and surfacing path; a running daemon may answer a repeated query from its cache for up to five minutes. It stays in the store with its embedding and edges, and `cairn_query` with its id still returns it. The run is noted in the memory's metadata, so undo does not depend on `forgetting_log`, which is pruned after 90 days. A ruling is never archived, and neither is a memory that changed after the reviews.
 
 ---
 

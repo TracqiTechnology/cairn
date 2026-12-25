@@ -237,6 +237,13 @@ class TestArchivedExcludedEverywhere:
         near = generate_embedding("Archived phrase-needle content about sync cursor recovery")
         assert nid not in {r.id for r in store.find_similar(near)}
 
+    @pytest.mark.parametrize("vectors", [True, False])
+    def test_search_within_a_type_excludes_archived(self, store, vectors, monkeypatch):
+        nid = self._archive_one(store)
+        monkeypatch.setattr(type(store), "_vector_search_enabled", property(lambda self: vectors))
+        found = store.query_by_type("phrase-needle content about sync cursor recovery", "task_completion")
+        assert nid not in {r.id for r in found}
+
     def test_context_items_exclude_archived(self, store):
         from cairn.server.context_handlers import _query_by_event_type
         nid = self._archive_one(store)
