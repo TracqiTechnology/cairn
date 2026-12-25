@@ -1289,7 +1289,11 @@ def cmd_dream(args):
     from cairn.dream import VERDICTS, trial
     from cairn.memory_format import cap_summary
 
-    report = trial(str(CAIRN_DIR / "cairn.db"), project=args.project, only=args.only or (),
+    store = CAIRN_DIR / "cairn.db"
+    if not store.exists():
+        print(f"No memory store at {store}")
+        sys.exit(1)
+    report = trial(str(store), project=args.project, only=args.only or (),
                    max_groups=args.max_groups)
     if report["status"] == "no_llm":
         print("The LLM gave no answer. Set CAIRN_LLM_PROVIDER and its key; see `cairn doctor`.")

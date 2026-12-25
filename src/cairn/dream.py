@@ -58,7 +58,8 @@ MAX_GROUP_CHARS = 14000
 # sits at 0.80 to its nearest neighbour (see SUPERSEDE_MIN_SIMILARITY).
 MIN_SIMILARITY = 0.60
 
-_EXCERPT_CHARS = 4000
+# Above this a memory is cut in the prompt, and then always kept.
+_EXCERPT_CHARS = 12000
 _MAX_LESSON_CHARS = 700
 _WORKERS = 8
 # No answer at all after this many groups: the provider is down.
@@ -102,37 +103,45 @@ def open_read_only(db_path: str) -> sqlite3.Connection:
     return sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=30)
 
 
-def _utc(stamp: str) -> str:
-    """One format for every row, so that comparing the strings compares the times."""
-    moment = datetime.fromisoformat(stamp)
+def _utc(stamp: str) -> Optional[str]:
+    """One format for every row, so that comparing the strings compares the times.
+    None when *stamp* is not a time."""
+    try:
+        moment = datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return None
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     return moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
 def load_memories(conn: sqlite3.Connection, project: Optional[str] = None) -> List[Memory]:
-    """Active knowledge memories that have an embedding."""
+    """Active knowledge memories. One without a usable embedding or time is
+    left out, and so left alone."""
     marks = ",".join("?" * len(DREAM_TYPES))
     sql = f"""SELECT m.node_id, m.event_type, COALESCE(m.project, ''), COALESCE(m.entity_id, ''),
                      m.created_at, m.content, e.embedding
               FROM memories m JOIN memory_embeddings e ON e.memory_id = m.id
-              WHERE m.event_type IN ({marks}) AND (m.status IS NULL OR m.status = 'active')"""
+              WHERE m.event_type IN ({marks}) AND (m.status IS NULL OR m.status = 'active')
+                AND length(e.embedding) > 0 AND length(e.embedding) % 4 = 0"""
     params: List[Any] = list(DREAM_TYPES)
     if project is not None:
         sql += " AND m.project = ?"
         params.append(project)
-    return [Memory(*row[:4], _utc(row[4]), row[5] or "", np.frombuffer(row[6], dtype=np.float32))
-            for row in conn.execute(sql + " ORDER BY m.id DESC", params)]
+    return [Memory(*row[:4], created_at, row[5] or "", np.frombuffer(row[6], dtype=np.float32))
+            for row in conn.execute(sql + " ORDER BY m.id DESC", params)
+            if (created_at := _utc(row[4])) is not None]
 
 
 def group_memories(memories: Sequence[Memory]) -> List[List[Memory]]:
     """Split *memories* into groups of near neighbours, newest memory first.
 
-    A group never spans projects or entities. Every memory is in exactly one.
+    A group never spans projects or entities, nor vectors of two embedding
+    models, which cannot be compared. Every memory is in exactly one.
     """
-    scopes: Dict[Tuple[str, str], List[Memory]] = defaultdict(list)
+    scopes: Dict[Tuple[str, str, int], List[Memory]] = defaultdict(list)
     for m in memories:
-        scopes[(m.project, m.entity_id)].append(m)
+        scopes[(m.project, m.entity_id, m.vector.size)].append(m)
 
     groups: List[List[Memory]] = []
     for members in scopes.values():
@@ -181,7 +190,7 @@ def _parse(raw: str) -> Optional[List[Dict[str, Any]]]:
         return None
     try:
         entries = json.loads(raw[start:end + 1]).get("verdicts")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         return None
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         return None
@@ -199,10 +208,11 @@ _RULING_TYPES = frozenset({"constraint", "user_preference"})
 def _ruling_pattern(people: Tuple[str, ...]) -> "re.Pattern[str]":
     person = "(?:" + "|".join(["operator", "owner", "user", *map(re.escape, people)]) + ")"
     return re.compile(
-        r"\bruling\b|\bruled\b"
+        r"\brulings?\b|\bruled\b"
+        rf"|\bper (?:the )?{person}\b|\b{person} asked (?:to|for|that)\b"
         rf"|\b{person}(?:['’]s)?[\s:,(-]{{1,3}}(?:\S+\s+){{0,3}}?"
         r"(?:decisions?|decided|decides|chose|choice|approved|rejected|confirmed|waived|wants|"
-        r"prefers|preference|rules?|said|says|directive|design)\b"
+        r"prefers|preference|rules?|said|says|directive|design|call)\b"
         r"|\b(?:decisions?|directives?|decided|approved|rejected|confirmed|requested|chosen|waived)"
         rf"[\s:,(-]{{1,3}}(?:(?:by|from|of)\s+)?(?:the\s+)?{person}\b",
         re.IGNORECASE)
@@ -224,20 +234,32 @@ def ruling_people(config: Dict[str, Any]) -> Tuple[str, ...]:
     return tuple(p for p in people if isinstance(p, str) and p.strip()) if isinstance(people, list) else ()
 
 
+def _is_yes(flag: Any) -> bool:
+    """The model's ruling flag. Whatever is not a plain no counts as a yes."""
+    return bool(flag) and str(flag).strip().lower() not in ("false", "no", "none", "null", "0", "")
+
+
 def is_ruling(memory: Memory, people: Tuple[str, ...] = ()) -> bool:
     """Whether the memory records what a person decided. Errs towards yes."""
     return memory.event_type in _RULING_TYPES or bool(_ruling_pattern(people).search(memory.content))
 
 
-# What a lesson must not invent: numbers, and names that look like code.
-_FACT_RE = re.compile(r"\b\w*\d\w*(?:[.,:]\w*\d\w*)*|\b\w+(?:[_./]\w+)+|\b\w*[a-z][A-Z]\w*")
+# What a lesson must not invent: numbers, flags, and names that look like code.
+_FACT_RE = re.compile(
+    r"(?<!\w)-{1,2}\w[\w-]*"          # --no-verify
+    r"|\b\w+(?:[_./]\w+)+"            # s3.delete, src/cairn/llm.py, 5.83.1
+    r"|\b\w+(?:-\w+){2,}"             # pool-only-reaper, 2026-12-24
+    r"|\b\w*\d\w*(?:[,:]\w*\d\w*)*"  # 401, v2, 20:15
+    r"|\b\w*[a-z][A-Z]\w*")           # NotificationDto
 
 
 def invented_facts(lesson: str, source: str) -> List[str]:
     """Numbers and code-like names in *lesson* that *source* does not contain."""
     def known(fact: str) -> bool:
-        edge = r"\d" if fact[0].isdigit() and fact[-1].isdigit() else r"\w"  # "401" is in "401s", 3 not in 30
-        return bool(re.search(rf"(?<!{edge}){re.escape(fact)}(?!{edge})", source, re.IGNORECASE))
+        # A whole number may carry a unit ("401s", "300 ms" as "300ms"), but is
+        # never part of another number, a version or a hash.
+        after = r"(?=[a-z]{0,2}(?:\W|$))(?![.,]\d)" if fact.isdigit() else r"(?!\w)"
+        return bool(re.search(rf"(?<!\w)(?<!\d\.){re.escape(fact)}{after}", source, re.IGNORECASE))
 
     return [fact for fact in _FACT_RE.findall(lesson) if not known(fact)]
 
@@ -259,12 +281,14 @@ def check_answer(group: Sequence[Memory], raw: str,
     if any(e.get("verdict") not in VERDICTS for e in entries):
         return None
 
-    ruling = {a: is_ruling(m, people) or answer[a].get("ruling") is True for a, m in by_alias.items()}
+    ruling = {a: is_ruling(m, people) or _is_yes(answer[a].get("ruling")) for a, m in by_alias.items()}
     checked: Dict[str, Dict[str, Any]] = {}
     for alias, memory in by_alias.items():
         entry = answer[alias]
         verdict, kept, extra = entry["verdict"], "", {}
-        if verdict in ("record", "mixed") and ruling[alias]:
+        if verdict != "lasting" and len(memory.content) > _EXCERPT_CHARS:
+            kept = "the model saw only a part of it"
+        elif verdict in ("record", "mixed") and ruling[alias]:
             kept = "a ruling is never archived or reworded"
         elif verdict == "mixed":
             lesson = entry.get("lesson")
@@ -299,7 +323,7 @@ def check_answer(group: Sequence[Memory], raw: str,
     # A ruling changed in part stays, whatever the verdict said.
     for alias, memory in by_alias.items():
         named = answer[alias].get("amends")
-        amended = [a for a in (named if isinstance(named, list) else []) if a in by_alias and a != alias
+        amended = [a for a in (named if isinstance(named, list) else []) if isinstance(a, str) and a in by_alias and a != alias
                    and by_alias[a].created_at < memory.created_at]
         for a in amended:
             if checked[a]["verdict"] == "outdated":

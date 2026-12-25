@@ -86,6 +86,10 @@ def test_an_answer_in_a_code_fence_is_read():
     ("Bill detail layout refresh (owner design 2026-10-05): six containers.", "decision"),
     ("The legacy engine is RETIRED (owner confirmed 2026-11-23).", "decision"),
     ("Exports take the levelled car; approved by the operator on 24 Dec.", "lesson_learned"),
+    ("Operator rulings 20 Dec 2026 (planning): (1) Hearings: build the search first.", "decision"),
+    ("The user asked to never auto-merge.", "decision"),
+    ("Per the owner, reports carry no logo.", "decision"),
+    ("Owner call 2026-12-22: keep both fixes.", "decision"),
 ])
 @pytest.mark.parametrize("said", ["record", "mixed"])
 def test_a_ruling_is_kept_whatever_the_model_says(content, event_type, said):
@@ -102,9 +106,11 @@ def test_configured_people_make_rulings_too(tmp_cairn_dir):
     assert D.check_answer(group, raw, D.ruling_people(D.dream_config()))[0]["verdict"] == "lasting"
 
 
-def test_the_model_can_mark_a_ruling_the_pattern_misses():
-    got = verdicts([memory("a", "Pages explain nothing.")], {"verdict": "record", "ruling": True})["a"]
-    assert got["verdict"] == "lasting"
+@pytest.mark.parametrize("flag,kept", [(True, True), ("true", True), ("yes", True), (1, True),
+                                       (False, False), ("false", False), ("", False), (None, False), (0, False)])
+def test_the_model_can_mark_a_ruling_the_pattern_misses(flag, kept):
+    got = verdicts([memory("a", "Pages explain nothing.")], {"verdict": "record", "ruling": flag})["a"]
+    assert got["verdict"] == ("lasting" if kept else "record")
 
 
 def test_a_plain_record_is_not_taken_for_a_ruling():
@@ -156,6 +162,20 @@ def test_a_ruling_changed_in_part_stays_beside_the_one_that_changes_it():
     assert got["new"]["amends"] == ["old"]
 
 
+@pytest.mark.parametrize("amends", [[["m2"]], [{"id": "m2"}], {"m2": 1}, "m2", 7, [None]])
+def test_a_misshapen_amends_is_ignored(amends):
+    got = verdicts([memory("new", day=2), memory("old", day=1)],
+                   {"verdict": "record", "amends": amends}, {"verdict": "record"})
+    assert {e["verdict"] for e in got.values()} == {"record"}
+
+
+def test_a_memory_the_model_saw_only_in_part_is_kept(monkeypatch):
+    monkeypatch.setattr(D, "_EXCERPT_CHARS", 60)
+    long = "PR #1 merged. " * 8 + "Never run the XLSX exporter on prod, it corrupts rows."
+    assert "[cut]" in D.build_prompt([memory("a", long)])
+    assert verdicts([memory("a", long)], {"verdict": "record"})["a"]["verdict"] == "lasting"
+
+
 # -- shortened memories -----------------------------------------------------------
 
 def test_a_lesson_keeps_to_the_words_of_its_memory():
@@ -181,6 +201,18 @@ def test_a_number_written_with_a_suffix_is_not_invented():
     source = "The lock endpoint 401s through the proxy, so live specs run unlocked on this machine. " * 2
     assert D.invented_facts("The endpoint gives 401 through the proxy.", source) == []
     assert D.invented_facts("The endpoint gives 40 through the proxy.", source) == ["40"]
+
+
+@pytest.mark.parametrize("lesson,invented", [
+    ("Never pass --no-verify to the hook.", "--no-verify"),
+    ("Stop the pool-only-reaper first.", "pool-only-reaper"),
+    ("Retry 3 times.", "3"),
+    ("It returns 401.", "401"),
+    ("Call s3.delete first.", "s3.delete"),
+    ("Use oauth2/token.", "oauth2/token"),
+])
+def test_part_of_a_name_or_number_does_not_vouch_for_it(lesson, invented):
+    assert D.invented_facts(lesson, "Release v2.3 from commit a401f; s3 upload needs care, as does oauth2.") == [invented]
 
 
 # -- the trial on a store -----------------------------------------------------------
@@ -281,6 +313,20 @@ def test_a_provider_that_is_down_stops_the_trial(store, monkeypatch):
     assert len(calls) < 20
 
 
+def test_rows_that_cannot_be_compared_do_not_stop_the_trial(seeded, store, says_record):
+    path, ids = seeded
+    broken = [store.store(content=f"Row {i} stands alone.", metadata={"event_type": "decision", "project": "mxt",
+                                                                       "entity_id": "mxt"}, skip_inference=True)
+              for i in range(3)]
+    row = "(SELECT id FROM memories WHERE node_id = ?)"
+    store._conn.execute(f"UPDATE memory_embeddings SET embedding = ? WHERE memory_id = {row}",
+                        (np.ones(2, dtype=np.float32).tobytes(), broken[0]))  # an older, smaller model
+    store._conn.execute(f"UPDATE memory_embeddings SET embedding = x'0102' WHERE memory_id = {row}", (broken[1],))
+    store._conn.execute("UPDATE memories SET created_at = '2026-12-24T10:00:00 UTC' WHERE node_id = ?", (broken[2],))
+    store._conn.commit()
+    assert {e["id"] for e in D.trial(path, project="mxt")["verdicts"]} == {ids["elsewhere"], broken[0]}
+
+
 def test_one_unusable_answer_leaves_the_other_groups(seeded, monkeypatch):
     path, ids = seeded
 
@@ -327,3 +373,13 @@ def test_the_command_fails_without_an_llm(seeded, monkeypatch, capsys, tmp_path)
         run_cli(monkeypatch, tmp_path, seeded[0])
     assert stop.value.code == 1
     assert "no answer" in capsys.readouterr().out
+
+
+def test_the_command_says_when_there_is_no_store(monkeypatch, capsys, tmp_path):
+    from cairn import cli
+    monkeypatch.setattr(cli, "CAIRN_DIR", tmp_path / "nowhere")
+    monkeypatch.setattr(sys, "argv", ["cairn", "dream"])
+    with pytest.raises(SystemExit) as stop:
+        cli.main()
+    assert stop.value.code == 1
+    assert "No memory store" in capsys.readouterr().out
