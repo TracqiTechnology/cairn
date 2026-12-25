@@ -178,6 +178,43 @@ def test_after_running_out_of_time_reranking_pauses(model, monkeypatch):
     assert reranker.cross_encoder_score("q", ["a"]) == [0.0]
 
 
+def test_a_rerank_that_started_late_does_not_pause_the_others(model, monkeypatch):
+    """Waiting for its turn used up its time. That says nothing about the machine."""
+    monkeypatch.setenv("CAIRN_CE_BUDGET_MS", "1000")
+    first_inside, release = threading.Event(), threading.Event()
+
+    def run(feed, options):
+        if first_inside.is_set():
+            return _stuck_until_told_to_stop(feed, options)
+        first_inside.set()
+        release.wait(WAIT_S)
+        return _scores(feed)
+
+    model(run)
+    first = threading.Thread(target=reranker.cross_encoder_score, args=("q", ["a"]))
+    second = threading.Thread(target=reranker.cross_encoder_score, args=("q", ["a"]))
+    first.start()
+    assert first_inside.wait(WAIT_S)
+    second.start()
+    time.sleep(0.3)
+    release.set()
+    first.join(WAIT_S)
+    second.join(WAIT_S)
+
+    model(lambda feed, options: _scores(feed))
+    assert reranker.cross_encoder_score("q", ["a"]) == [0.0]
+
+
+def test_a_caller_with_less_time_does_not_pause_the_others(model, monkeypatch):
+    monkeypatch.setenv("CAIRN_CE_BUDGET_MS", "10000")
+    model(_stuck_until_told_to_stop)
+    with reranker.time_limit(0.05):
+        assert reranker.cross_encoder_score("q", ["a"]) is None
+
+    model(lambda feed, options: _scores(feed))
+    assert reranker.cross_encoder_score("q", ["a"]) == [0.0]
+
+
 def test_a_rerank_within_its_limit_is_used(model, monkeypatch):
     monkeypatch.setenv("CAIRN_CE_BUDGET_MS", "10000")
     model(lambda feed, options: _scores(feed))
@@ -197,5 +234,5 @@ def test_evaluation_ignores_the_limit(model, monkeypatch):
 
     model(slow)
     assert reranker.cross_encoder_score("q", ["a"]) is None
-    with reranker.without_time_limit():
+    with reranker.time_limit(None):
         assert reranker.cross_encoder_score("q", ["a"]) == [0.0]

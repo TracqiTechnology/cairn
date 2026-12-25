@@ -156,25 +156,31 @@ _thread_state = threading.local()
 
 
 @contextlib.contextmanager
-def without_time_limit():
-    """Ignore CAIRN_CE_BUDGET_MS on this thread. For evaluation, whose scores
-    must not depend on how busy the machine was."""
-    previous = getattr(_thread_state, "unlimited", False)
-    _thread_state.unlimited = True
+def time_limit(seconds: float | None):
+    """Replace the limit of CAIRN_CE_BUDGET_MS on this thread, where one is set.
+
+    ``None`` lifts it, for evaluation, whose scores must not depend on how busy
+    the machine was. A number is for callers that have less time than a query.
+    """
+    previous = getattr(_thread_state, "limit", ())
+    _thread_state.limit = (seconds,)
     try:
         yield
     finally:
-        _thread_state.unlimited = previous
+        _thread_state.limit = previous
 
 
-def _time_limit_s() -> float | None:
-    if getattr(_thread_state, "unlimited", False):
-        return None
+def _default_limit_s() -> float | None:
     try:
         budget_ms = float(os.environ.get("CAIRN_CE_BUDGET_MS", "0"))
     except ValueError:
         return None
     return budget_ms / 1000.0 if budget_ms > 0 else None
+
+
+def _time_limit_s() -> float | None:
+    default, own = _default_limit_s(), getattr(_thread_state, "limit", ())
+    return own[0] if own and default is not None else default
 
 
 def _run_session(session, feed: dict, deadline: float | None):
@@ -188,6 +194,7 @@ def _run_session(session, feed: dict, deadline: float | None):
     try:
         if _time_module.monotonic() < _paused_until:
             return None  # the call ahead of us ran out
+        started = _time_module.monotonic()
         import onnxruntime as ort
 
         options = ort.RunOptions()
@@ -198,11 +205,14 @@ def _run_session(session, feed: dict, deadline: float | None):
         try:
             return session.run(None, feed, options)
         except Exception:
-            if options.terminate:
+            if not options.terminate:
+                raise
+            # Only a run that had the whole limit shows the machine is too busy.
+            # One that waited for its turn, or whose caller had less time, does not.
+            if deadline - started >= 0.9 * (_default_limit_s() or 0):
                 _paused_until = _time_module.monotonic() + _PAUSE_S
                 logger.warning("Cross-encoder ran out of time; not reranking for %.0f s", _PAUSE_S)
-                return None
-            raise
+            return None
         finally:
             stop.cancel()
     finally:

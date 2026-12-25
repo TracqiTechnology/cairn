@@ -109,6 +109,7 @@ class RetrievalContext:
     # cache / timing
     cache_key: Any
     now_mono: float
+    cache_generation: int = 0  # as the query began; any write since then bumps the store's
     # caller does its own access/log accounting (see QueryMixin.record_surfacing)
     ambient: bool = False
     # hard project scope: a lower-cased slug, "" for none (see QueryMixin.query)
@@ -213,6 +214,7 @@ class QueryMixin:
 
         # --- Query result cache: check (tiered TTL #2) ---
         _cache_key = None
+        _cache_generation = self._cache_generation
         if use_cache:
             _cache_key = (
                 query_text, limit, session_id,
@@ -333,7 +335,8 @@ class QueryMixin:
             skip_vec=skip_vec, query_embedding=query_embedding,
             pw_vec=pw_vec, pw_text=pw_text, pw_word=pw_word, pw_ctx=pw_ctx, pw_graph=pw_graph,
             ctx_min_vec=ctx_min_vec, ctx_min_text=ctx_min_text, ctx_min_composite=ctx_min_composite,
-            cache_key=_cache_key, now_mono=now_mono, ambient=ambient,
+            cache_key=_cache_key, cache_generation=_cache_generation,
+            now_mono=now_mono, ambient=ambient,
             strict_project=(strict_project or "").strip().lower(),
         )
 
@@ -1569,7 +1572,10 @@ class QueryMixin:
         # --- Query result cache: store (tiered TTL #2) ---
         if _cache_key is not None:
             with self._cache_lock:
-                self._query_cache[_cache_key] = (now_mono, deduped, _confidence)
+                # A write since this query began cleared the cache; results
+                # from before it must not go back in.
+                if self._cache_generation == ctx.cache_generation:
+                    self._query_cache[_cache_key] = (now_mono, deduped, _confidence)
                 while len(self._query_cache) > _QUERY_CACHE_MAX:
                     self._query_cache.popitem(last=False)
         if session_id and deduped:

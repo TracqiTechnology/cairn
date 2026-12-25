@@ -132,3 +132,29 @@ async def test_a_failing_handler_still_reports_its_error(server, monkeypatch):
     monkeypatch.setitem(server.HANDLERS, "cairn_stats", handler)
 
     assert _text(await server.call_tool("cairn_stats", {})) == "Error in cairn_stats: database is on fire"
+
+
+async def test_a_memory_stored_during_a_query_is_not_cached_away(server, monkeypatch, _reset_bridge):
+    """The query searched before the store and finishes after it. Its results
+    are out of date, so the next identical query must search again."""
+    from cairn.bridge import _get_store
+    from cairn.sqlite_store import SQLiteStore
+
+    monkeypatch.setenv("CAIRN_SKIP_EMBEDDINGS", "1")
+    db = _get_store()
+    db.store(content="Release signing uses the acme keystore", metadata={"event_type": "decision"},
+             skip_inference=True)
+    rerank, stored = SQLiteStore._query_phase_cross_encode, []
+
+    def store_meanwhile(self, ctx):
+        if not stored:
+            stored.append(db.store(content="Release signing moved to the globex keystore",
+                                   metadata={"event_type": "decision"}, skip_inference=True))
+        return rerank(self, ctx)
+
+    monkeypatch.setattr(SQLiteStore, "_query_phase_cross_encode", store_meanwhile)
+    ask = {"query": "release signing keystore"}
+
+    assert stored == []
+    await server.call_tool("cairn_query", ask)
+    assert stored[0] in _text(await server.call_tool("cairn_query", ask))
